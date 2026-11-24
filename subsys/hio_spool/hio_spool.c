@@ -21,12 +21,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 LOG_MODULE_REGISTER(hio_spool, CONFIG_HIO_SPOOL_LOG_LEVEL);
 
 /*
- * Front-end of the spool: argument checks, the size limit and the mutex over
- * the storage backend (hio_spool_backend.h).
+ * Front-end of the spool: argument checks, the size limit, the mutex over the
+ * storage backend (hio_spool_backend.h) and the state of the storage kept in
+ * RAM.
  */
 
 /* 2020-01-01T00:00:00Z - an earlier time means the RTC is not set */
@@ -37,6 +39,154 @@ LOG_MODULE_REGISTER(hio_spool, CONFIG_HIO_SPOOL_LOG_LEVEL);
 
 static K_MUTEX_DEFINE(m_lock);
 
+/* State of the storage, so that peek, count and save need no scan (one scan
+ * of 10 messages on 64 KiB LittleFS blocks reads the flash up to 65 000
+ * times). Under m_lock. Any result of the backend that the cache does not
+ * explain invalidates it, so a change behind the spool shows after an error;
+ * the next call scans again. */
+static struct {
+	/* `count` and `newest` are valid */
+	bool valid;
+	/* `oldest` is valid; unknown after a delete of the oldest message until
+	 * the next scan */
+	bool oldest_known;
+	int count;
+	hio_spool_id oldest;
+	/* Not below any stored identifier, also after a delete of the newest
+	 * message or of all of them, and kept when the cache is invalidated -
+	 * an identifier must not come back */
+	hio_spool_id newest;
+} m_cache;
+
+static void cache_invalidate(void)
+{
+	m_cache.valid = false;
+}
+
+/* Take the state read from the storage. The bound of the newest identifier
+ * survives an invalidation (0 after a reboot), so an identifier does not come
+ * back after a storage error either. */
+static void cache_set(int count, hio_spool_id oldest, hio_spool_id newest)
+{
+	if (m_cache.newest > newest) {
+		newest = m_cache.newest;
+	}
+
+	m_cache.valid = true;
+	m_cache.oldest_known = true;
+	m_cache.count = count;
+	m_cache.oldest = oldest;
+	m_cache.newest = newest;
+}
+
+/* Make the cache valid, with the oldest message known when `need_oldest`;
+ * scan the storage only when it is not */
+static int cache_fill(bool need_oldest)
+{
+	int ret;
+
+	if (m_cache.valid && (m_cache.oldest_known || !need_oldest)) {
+		return 0;
+	}
+
+	struct hio_spool_backend_scan scan;
+	ret = hio_spool_backend_scan(&scan);
+	if (ret) {
+		LOG_ERR("Call `hio_spool_backend_scan` failed: %d", ret);
+		cache_invalidate();
+		return ret;
+	}
+
+	cache_set(scan.count, scan.oldest, scan.newest);
+
+	return 0;
+}
+
+/* The message `id` was stored (the cache is valid) */
+static void cache_add(hio_spool_id id)
+{
+	if (!m_cache.count) {
+		m_cache.oldest = id;
+		m_cache.oldest_known = true;
+	}
+
+	m_cache.count++;
+	m_cache.newest = id;
+}
+
+/* `id` is older than every stored message (e.g. dropped by a save while the
+ * caller held it) */
+static bool cache_below_oldest(hio_spool_id id)
+{
+	if (!m_cache.valid || !m_cache.count) {
+		return false;
+	}
+
+	return m_cache.oldest_known ? id < m_cache.oldest : id <= m_cache.oldest;
+}
+
+/* The message `id` was deleted */
+static void cache_remove(hio_spool_id id)
+{
+	if (!m_cache.valid) {
+		return;
+	}
+
+	/* A message the cache does not know - the storage changed behind the
+	 * spool */
+	if (!m_cache.count || id > m_cache.newest || cache_below_oldest(id)) {
+		cache_invalidate();
+		return;
+	}
+
+	m_cache.count--;
+
+	if (!m_cache.count) {
+		m_cache.oldest_known = true;
+	} else if (id == m_cache.oldest) {
+		m_cache.oldest_known = false;
+	}
+}
+
+/* The backend failed on the message `id` */
+static void cache_error(hio_spool_id id, int err)
+{
+	/* What the cache says - no reason to scan */
+	if (err == -ENOENT && cache_below_oldest(id)) {
+		return;
+	}
+
+	cache_invalidate();
+}
+
+/* Delete the oldest message; -ENOSPC when there is none */
+static int drop_oldest(hio_spool_id *id)
+{
+	int ret;
+
+	ret = cache_fill(true);
+	if (ret) {
+		return ret;
+	}
+
+	if (!m_cache.count) {
+		return -ENOSPC;
+	}
+
+	*id = m_cache.oldest;
+
+	ret = hio_spool_backend_delete(*id);
+	if (ret) {
+		LOG_ERR("Call `hio_spool_backend_delete` failed: %d", ret);
+		cache_invalidate();
+		return ret;
+	}
+
+	cache_remove(*id);
+
+	return 0;
+}
+
 /* Storage full - drop the oldest message to make room; -ENOSPC when there is
  * none. `freed` tells whether the drop freed storage (not when the message
  * was too small to take any, or other files fill the storage). */
@@ -44,14 +194,7 @@ static int drop_for_room(bool *freed)
 {
 	int ret;
 
-	struct hio_spool_backend_scan scan;
-	ret = hio_spool_backend_scan(&scan);
-	if (ret) {
-		LOG_ERR("Call `hio_spool_backend_scan` failed: %d", ret);
-		return ret;
-	}
-
-	if (!scan.count) {
+	if (!m_cache.count) {
 		return -ENOSPC;
 	}
 
@@ -59,21 +202,23 @@ static int drop_for_room(bool *freed)
 	ret = hio_spool_backend_get_free(&free_before);
 	if (ret) {
 		LOG_ERR("Call `hio_spool_backend_get_free` failed: %d", ret);
+		cache_invalidate();
 		return ret;
 	}
 
-	ret = hio_spool_backend_delete(scan.oldest);
+	hio_spool_id dropped;
+	ret = drop_oldest(&dropped);
 	if (ret) {
-		LOG_ERR("Call `hio_spool_backend_delete` failed: %d", ret);
 		return ret;
 	}
 
-	LOG_WRN("Storage full - dropped the oldest message: %llu", (unsigned long long)scan.oldest);
+	LOG_WRN("Storage full - dropped the oldest message: %llu", (unsigned long long)dropped);
 
 	uint64_t free_after;
 	ret = hio_spool_backend_get_free(&free_after);
 	if (ret) {
 		LOG_ERR("Call `hio_spool_backend_get_free` failed: %d", ret);
+		cache_invalidate();
 		return ret;
 	}
 
@@ -107,45 +252,28 @@ static int save(const void *buf, size_t len, hio_spool_id *id)
 		return -EAGAIN;
 	}
 
-	/* One pass over the storage gives the count, the message to drop and
-	 * the identifier the new message must follow */
-	struct hio_spool_backend_scan scan;
-	ret = hio_spool_backend_scan(&scan);
+	/* The count and the identifier the new message must follow */
+	ret = cache_fill(false);
 	if (ret) {
-		LOG_ERR("Call `hio_spool_backend_scan` failed: %d", ret);
 		return ret;
 	}
 
-	bool empty = !scan.count;
-	hio_spool_id newest = scan.newest;
-
-	if (scan.count >= size && on_full == HIO_SPOOL_ON_FULL_DROP_NEW) {
+	if (m_cache.count >= size && on_full == HIO_SPOOL_ON_FULL_DROP_NEW) {
 		LOG_WRN("Spool full - message refused");
 		return -ENOSPC;
 	}
 
-	/* Spool full - drop the oldest message(s) to make room for the newest */
-	while (scan.count >= size) {
-		ret = hio_spool_backend_delete(scan.oldest);
+	/* Spool full - drop the oldest message(s) to make room for the newest
+	 * (more than one only after the size was lowered) */
+	while (m_cache.count >= size) {
+		hio_spool_id dropped;
+		ret = drop_oldest(&dropped);
 		if (ret) {
-			LOG_ERR("Call `hio_spool_backend_delete` failed: %d", ret);
 			return ret;
 		}
 
 		LOG_WRN("Spool full - dropped the oldest message: %llu",
-			(unsigned long long)scan.oldest);
-
-		scan.count--;
-
-		/* More than one drop only after the size was lowered - find the
-		 * next oldest (the loop ends when the spool is empty) */
-		if (scan.count >= size) {
-			ret = hio_spool_backend_scan(&scan);
-			if (ret) {
-				LOG_ERR("Call `hio_spool_backend_scan` failed: %d", ret);
-				return ret;
-			}
-		}
+			(unsigned long long)dropped);
 	}
 
 	/* A drop that frees no storage still makes room in the directory - one
@@ -153,8 +281,26 @@ static int save(const void *buf, size_t len, hio_spool_id *id)
 	bool freed = true;
 
 	for (int drops = 0;; drops++) {
-		ret = hio_spool_backend_save(buf, len, ts, empty ? NULL : &newest, id);
-		if (ret != -ENOSPC || on_full != HIO_SPOOL_ON_FULL_DROP_OLDEST) {
+		hio_spool_id new_id;
+		ret = hio_spool_backend_save(buf, len, ts, &m_cache.newest, &new_id);
+		if (!ret) {
+			cache_add(new_id);
+
+			if (id) {
+				*id = new_id;
+			}
+
+			return 0;
+		}
+
+		/* -ENOSPC leaves nothing behind; any other error may (a failed
+		 * cleanup), -EEXIST means the storage changed behind the spool */
+		if (ret != -ENOSPC) {
+			cache_invalidate();
+			return ret;
+		}
+
+		if (on_full != HIO_SPOOL_ON_FULL_DROP_OLDEST) {
 			return ret;
 		}
 
@@ -198,23 +344,20 @@ int hio_spool_peek(hio_spool_id *id)
 		return -EINVAL;
 	}
 
-	struct hio_spool_backend_scan scan;
-
 	k_mutex_lock(&m_lock, K_FOREVER);
-	ret = hio_spool_backend_scan(&scan);
+
+	ret = cache_fill(true);
+	if (!ret) {
+		if (m_cache.count) {
+			*id = m_cache.oldest;
+		} else {
+			ret = -ENOENT;
+		}
+	}
+
 	k_mutex_unlock(&m_lock);
 
-	if (ret) {
-		return ret;
-	}
-
-	if (!scan.count) {
-		return -ENOENT;
-	}
-
-	*id = scan.oldest;
-
-	return 0;
+	return ret;
 }
 
 int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
@@ -226,7 +369,12 @@ int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
 	}
 
 	k_mutex_lock(&m_lock, K_FOREVER);
+
 	ret = hio_spool_backend_next(after, id);
+	if (ret && ret != -ENOENT) {
+		cache_invalidate();
+	}
+
 	k_mutex_unlock(&m_lock);
 
 	return ret;
@@ -241,8 +389,34 @@ int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
 	}
 
 	k_mutex_lock(&m_lock, K_FOREVER);
+
+	/* -ENOENT also when the cache gave an identifier deleted behind the
+	 * spool */
 	ret = hio_spool_backend_load(id, buf);
+	if (ret && ret != -ENODATA && ret != -EFBIG) {
+		cache_error(id, ret);
+	}
+
 	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+struct chunk_ctx {
+	hio_spool_chunk_cb cb;
+	void *user_data;
+	bool failed;
+};
+
+/* Tell an error of the callback from an error of the storage */
+static int chunk_cb(const void *data, size_t len, void *user_data)
+{
+	struct chunk_ctx *ctx = user_data;
+
+	int ret = ctx->cb(data, len, ctx->user_data);
+	if (ret < 0) {
+		ctx->failed = true;
+	}
 
 	return ret;
 }
@@ -250,13 +424,19 @@ int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
 int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
 {
 	int ret;
+	struct chunk_ctx ctx = {.cb = cb, .user_data = user_data};
 
 	if (!cb) {
 		return -EINVAL;
 	}
 
 	k_mutex_lock(&m_lock, K_FOREVER);
-	ret = hio_spool_backend_load_cb(id, cb, user_data);
+
+	ret = hio_spool_backend_load_cb(id, chunk_cb, &ctx);
+	if (ret && ret != -ENODATA && !ctx.failed) {
+		cache_error(id, ret);
+	}
+
 	k_mutex_unlock(&m_lock);
 
 	return ret;
@@ -266,38 +446,53 @@ static int pop(struct hio_buf *buf, hio_spool_id *id)
 {
 	int ret;
 
-	*id = 0;
-
-	struct hio_spool_backend_scan scan;
-	ret = hio_spool_backend_scan(&scan);
-	if (ret) {
-		LOG_ERR("Call `hio_spool_backend_scan` failed: %d", ret);
-		return ret;
-	}
-
-	if (!scan.count) {
-		return -ENOENT;
-	}
-
-	*id = scan.oldest;
-
 	size_t used = hio_buf_get_used(buf);
 
-	/* On error the message stays (the buffer is untouched) */
-	ret = hio_spool_backend_load(scan.oldest, buf);
+	*id = 0;
+
+	/* -ENOENT of a cached oldest message deleted behind the spool must not
+	 * read as an empty spool - scan and try once more */
+	for (int attempt = 0;; attempt++) {
+		ret = cache_fill(true);
+		if (ret) {
+			return ret;
+		}
+
+		if (!m_cache.count) {
+			return -ENOENT;
+		}
+
+		*id = m_cache.oldest;
+
+		/* On error the message stays (the buffer is untouched) */
+		ret = hio_spool_backend_load(*id, buf);
+		if (ret != -ENOENT || attempt) {
+			break;
+		}
+
+		cache_invalidate();
+	}
+
 	if (ret) {
+		if (ret != -ENODATA && ret != -EFBIG) {
+			cache_invalidate();
+		}
+
 		return ret;
 	}
 
-	ret = hio_spool_backend_delete(scan.oldest);
+	ret = hio_spool_backend_delete(*id);
 	if (ret) {
 		LOG_ERR("Call `hio_spool_backend_delete` failed: %d", ret);
+		cache_invalidate();
 
 		/* The message stays - take it out of the buffer, or a retry
 		 * would append it twice */
 		(void)hio_buf_seek(buf, used);
 		return ret;
 	}
+
+	cache_remove(*id);
 
 	return 0;
 }
@@ -322,7 +517,16 @@ int hio_spool_delete(hio_spool_id id)
 	int ret;
 
 	k_mutex_lock(&m_lock, K_FOREVER);
+
+	/* -ENOENT also when the cache counts a message deleted behind the
+	 * spool */
 	ret = hio_spool_backend_delete(id);
+	if (ret) {
+		cache_error(id, ret);
+	} else {
+		cache_remove(id);
+	}
+
 	k_mutex_unlock(&m_lock);
 
 	return ret;
@@ -336,19 +540,16 @@ int hio_spool_count(int *count)
 		return -EINVAL;
 	}
 
-	struct hio_spool_backend_scan scan;
-
 	k_mutex_lock(&m_lock, K_FOREVER);
-	ret = hio_spool_backend_scan(&scan);
-	k_mutex_unlock(&m_lock);
 
-	if (ret) {
-		return ret;
+	ret = cache_fill(false);
+	if (!ret) {
+		*count = m_cache.count;
 	}
 
-	*count = scan.count;
+	k_mutex_unlock(&m_lock);
 
-	return 0;
+	return ret;
 }
 
 int hio_spool_clear(void)
@@ -359,9 +560,19 @@ int hio_spool_clear(void)
 int hio_spool_clear_keep(const hio_spool_id *keep)
 {
 	int ret;
+	bool kept;
 
 	k_mutex_lock(&m_lock, K_FOREVER);
-	ret = hio_spool_backend_clear(keep);
+
+	ret = hio_spool_backend_clear(keep, &kept);
+	if (ret) {
+		cache_invalidate();
+	} else if (kept) {
+		cache_set(1, *keep, *keep);
+	} else {
+		cache_set(0, 0, 0);
+	}
+
 	k_mutex_unlock(&m_lock);
 
 	return ret;
@@ -376,7 +587,12 @@ int hio_spool_get_stored_at(hio_spool_id id, int64_t *stored_at)
 	}
 
 	k_mutex_lock(&m_lock, K_FOREVER);
+
 	ret = hio_spool_backend_stored_at(id, stored_at);
+	if (ret) {
+		cache_error(id, ret);
+	}
+
 	k_mutex_unlock(&m_lock);
 
 	return ret;
@@ -386,3 +602,13 @@ int hio_spool_get_size(void)
 {
 	return g_hio_spool_config.size;
 }
+
+#if defined(CONFIG_ZTEST)
+/* A reboot for the tests: the state in RAM is gone, the storage stays */
+void hio_spool_test_reboot(void)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+	memset(&m_cache, 0, sizeof(m_cache));
+	k_mutex_unlock(&m_lock);
+}
+#endif

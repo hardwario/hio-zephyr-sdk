@@ -28,6 +28,15 @@ extern "C" {
  * except hio_spool_get_size() is serialized by the library mutex. The maximum
  * number of stored messages is the `size` item of the `spool` config module.
  *
+ * The spool directory belongs to the library: it keeps the number of stored
+ * messages and the oldest one in RAM, so a change made behind its back (e.g.
+ * with the file system shell) shows only after a call fails on it - e.g.
+ * hio_spool_peek() gives a message deleted that way until hio_spool_load() of
+ * it fails with -ENOENT. After any storage error the next call reads the
+ * storage again; -ENOENT of an identifier older than the oldest message (e.g.
+ * one a save dropped) and an error of the hio_spool_load_cb() callback are
+ * none.
+ *
  * Stack of the calling thread (static worst case of the call graph on an
  * nRF9151 build with LittleFS on SPI NOR flash, LittleFS compaction and the
  * driver paths included, logging on): about 3.6 KiB for hio_spool_save(),
@@ -40,7 +49,9 @@ extern "C" {
  *
  * Identifiers grow with every save, so the oldest message has the lowest one
  * (LittleFS backend: UTC time of the save in milliseconds, kept monotonic when
- * the clock steps back).
+ * the clock steps back). An identifier does not come back after its message
+ * is deleted, except after a reboot with the spool empty and the clock at or
+ * before the time of that save.
  */
 typedef uint64_t hio_spool_id;
 

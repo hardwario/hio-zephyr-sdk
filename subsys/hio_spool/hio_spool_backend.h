@@ -12,6 +12,7 @@
 #include <hio/hio_spool.h>
 
 /* Standard includes */
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -40,8 +41,8 @@ int hio_spool_backend_scan(struct hio_spool_backend_scan *scan);
 int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id);
 
 /* Store a message under a new identifier chosen by the backend from the UTC
- * time `ts` [s] (valid), greater than `newest` (NULL when the spool is
- * empty). -ENOSPC only when the failed save left nothing behind. */
+ * time `ts` [s] (valid), greater than `newest` (NULL: no bound). -ENOSPC
+ * only when the failed save left nothing behind. */
 int hio_spool_backend_save(const void *buf, size_t len, int64_t ts, const hio_spool_id *newest,
 			   hio_spool_id *id);
 int hio_spool_backend_load(hio_spool_id id, struct hio_buf *buf);
@@ -50,8 +51,8 @@ int hio_spool_backend_stored_at(hio_spool_id id, int64_t *stored_at);
 int hio_spool_backend_delete(hio_spool_id id);
 
 /* Delete everything in the storage of the spool except the message `keep`
- * (NULL = none) */
-int hio_spool_backend_clear(const hio_spool_id *keep);
+ * (NULL = none); `kept` tells whether the message `keep` is stored */
+int hio_spool_backend_clear(const hio_spool_id *keep, bool *kept);
 
 /* Free storage in units of the backend (LittleFS: blocks); a drop that does
  * not raise it cannot make room for a message */

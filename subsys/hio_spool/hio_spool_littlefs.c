@@ -580,12 +580,14 @@ int hio_spool_backend_delete(hio_spool_id id)
 	return 0;
 }
 
-int hio_spool_backend_clear(const hio_spool_id *keep)
+int hio_spool_backend_clear(const hio_spool_id *keep, bool *kept)
 {
 	int ret;
 	struct fs_dir_t dir;
 	struct fs_dirent entry;
 	char filepath[sizeof(DIR_SPOOL) + sizeof(entry.name)];
+
+	*kept = false;
 
 	fs_dir_t_init(&dir);
 
@@ -616,6 +618,7 @@ int hio_spool_backend_clear(const hio_spool_id *keep)
 
 		hio_spool_id id;
 		if (keep && !name_to_id(entry.name, &id) && id == *keep) {
+			*kept = true;
 			continue;
 		}
 

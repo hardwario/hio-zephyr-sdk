@@ -9,6 +9,7 @@
  * only the RTC and the config registration are stubbed (src/stubs.c).
  */
 
+#include "hio_spool_backend.h"
 #include "hio_spool_config.h"
 
 /* HIO includes */
@@ -20,7 +21,9 @@
 #include <zephyr/fs/fs.h>
 #include <zephyr/fs/littlefs.h>
 #include <zephyr/kernel.h>
+#include <zephyr/stats/stats.h>
 #include <zephyr/storage/flash_map.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
 
 /* Standard includes */
@@ -38,6 +41,23 @@
 /* Base timestamp [s]: 2026-01-01T00:00:00Z */
 #define TS_BASE_S 1767225600LL
 #define ID_BASE   ((hio_spool_id)TS_BASE_S * 1000)
+
+/* An identifier no test stores, newer than every stored one
+ * (9999-12-31T23:59:59Z) */
+#define ID_MISSING ((hio_spool_id)253402300799000)
+
+/* Geometry of the test file system -------------------------------------------*/
+
+#if DT_NODE_EXISTS(DT_NODELABEL(spool_lfs_partition))
+/* hio_spool.block64k: the LittleFS of wimber (block64k.overlay) */
+#define TEST_PARTITION spool_lfs_partition
+#else
+/* No MCUboot in the test - reuse the largest native_sim partition */
+#define TEST_PARTITION slot1_partition
+#endif
+
+#define BLOCK_SIZE DT_PROP(DT_NODELABEL(flash0), erase_block_size)
+#define BLOCK64K   (BLOCK_SIZE == 65536)
 
 /* Stubs (src/stubs.c) --------------------------------------------------------*/
 
@@ -62,13 +82,15 @@ int test_fs_unlink(const char *path)
 	return fs_unlink(path);
 }
 
+/* The next directory scan of the front-end fails with it when set */
+static int m_scan_ret;
+
 FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(m_lfs_data);
 
 static struct fs_mount_t m_mnt = {
 	.type = FS_LITTLEFS,
 	.fs_data = &m_lfs_data,
-	/* No MCUboot in the test - reuse the largest native_sim partition */
-	.storage_dev = (void *)PARTITION_ID(slot1_partition),
+	.storage_dev = (void *)PARTITION_ID(TEST_PARTITION),
 	.mnt_point = "/lfs1",
 };
 
@@ -77,7 +99,7 @@ static void *setup(void)
 	const struct flash_area *fa;
 
 	/* The flash simulator persists in flash.bin - start from scratch */
-	zassert_ok(flash_area_open(PARTITION_ID(slot1_partition), &fa));
+	zassert_ok(flash_area_open(PARTITION_ID(TEST_PARTITION), &fa));
 	zassert_ok(flash_area_erase(fa, 0, fa->fa_size));
 	flash_area_close(fa);
 
@@ -111,16 +133,33 @@ static void remove_spool_dir(void)
 	zassert_ok(fs_unlink(DIR_SPOOL));
 }
 
+/* hio_spool.c, CONFIG_ZTEST only: drop the state in RAM as a reboot does */
+void hio_spool_test_reboot(void);
+
+/* The spool keeps its state in RAM - make it read the storage again (-ENOENT
+ * of an identifier that is not older than the oldest message does) */
+static void forget_cache(void)
+{
+	zassert_equal(hio_spool_delete(ID_MISSING), -ENOENT);
+}
+
 static void before(void *fixture)
 {
 	ARG_UNUSED(fixture);
 
+	/* Left armed by a failed test - forget_cache() deletes too */
 	m_unlink_ret = 0;
+	m_scan_ret = 0;
 
 	remove_spool_dir();
 
 	/* Left behind by a failed test that fills the file system */
 	(void)fs_unlink(FILLER_PATH);
+
+	/* Every test starts as after a reboot: the bound of the newest
+	 * identifier survives an invalidation, so a forgotten cache would carry
+	 * the identifiers of the previous test over */
+	hio_spool_test_reboot();
 
 	g_hio_spool_config.size = 10;
 	g_hio_spool_config.on_full = HIO_SPOOL_ON_FULL_DROP_OLDEST;
@@ -210,8 +249,55 @@ static int count_files(void)
 	return count;
 }
 
-/* Bigger than the whole test partition (0x69000) - its save always fails */
-static uint8_t m_huge[512 * 1024];
+/* Directory scans of the front-end (CMakeLists.txt routes its calls of
+ * hio_spool_backend_scan() here) */
+static int m_scans;
+
+int test_backend_scan(struct hio_spool_backend_scan *scan)
+{
+	m_scans++;
+
+	if (m_scan_ret) {
+		int ret = m_scan_ret;
+		m_scan_ret = 0;
+		return ret;
+	}
+
+	return hio_spool_backend_scan(scan);
+}
+
+static uint32_t m_flash_read_calls;
+
+static int stats_cb(struct stats_hdr *hdr, void *arg, const char *name, uint16_t off)
+{
+	ARG_UNUSED(arg);
+
+	if (!strcmp(name, "flash_read_calls")) {
+		m_flash_read_calls = *(uint32_t *)((uint8_t *)hdr + off);
+	}
+
+	return 0;
+}
+
+/* Calls of flash_read() so far (flash simulator statistics) */
+static uint32_t flash_reads(void)
+{
+	struct stats_hdr *hdr = stats_group_find("flash_sim_stats");
+
+	zassert_not_null(hdr);
+	zassert_ok(stats_walk(hdr, stats_cb, NULL));
+
+	return m_flash_read_calls;
+}
+
+/* Bigger than the whole test partition - its save always fails */
+#if BLOCK64K
+#define HUGE_LEN (8 * 1024 * 1024)
+#else
+#define HUGE_LEN (512 * 1024)
+#endif
+
+static uint8_t m_huge[HUGE_LEN];
 
 /* Tests ported from the CHESTER spool ----------------------------------------*/
 
@@ -338,22 +424,8 @@ ZTEST(hio_spool, test_failed_write_leaves_no_file)
 	memset(m_huge, 0xaa, sizeof(m_huge));
 
 	zassert_true(hio_spool_save(m_huge, sizeof(m_huge), NULL) < 0);
-	zassert_equal(count(), 0, "a partially written message must be removed");
-}
-
-ZTEST(hio_spool, test_failed_cleanup_keeps_file)
-{
-	static uint8_t big[512 * 1024];
-
-	memset(big, 0xaa, sizeof(big));
-
-	/* The delete of the partial message fails - it stays and the error
-	 * says so */
-	m_unlink_ret = -EIO;
-	zassert_equal(hio_spool_save(big, sizeof(big), NULL), -EIO);
-	zassert_equal(m_unlink_ret, 0, "the backend did not delete the partial message");
-	zassert_equal(count_files(), 1);
-	zassert_equal(count(), 1);
+	zassert_equal(count(), 0);
+	zassert_equal(count_files(), 0, "a partially written message must be removed");
 }
 
 /* New tests ------------------------------------------------------------------*/
@@ -714,7 +786,7 @@ ZTEST(hio_spool, test_pop_empty_item_keeps_item)
 	zassert_equal(hio_buf_get_used(&buf), 0);
 }
 
-/* Big messages: 16000 B take 4 blocks of the 4 KiB test file system */
+/* Big messages: 16000 B take 4 blocks of 4 KiB, one of 64 KiB */
 #define BIG_LEN 16000
 
 static uint8_t m_big[BIG_LEN];
@@ -907,17 +979,37 @@ ZTEST(hio_spool, test_full_drop_new)
 	zassert_equal(peek(), ids[0]);
 }
 
+#if BLOCK64K
 /* Messages of BIG_LEN bytes that fit the empty test file system (measured) */
+#define FS_FULL_BIG_COUNT 110
+/* The size of a spool that fills the file system: above the range of the
+ * `size` item (100), as these blocks take more messages */
+#define FS_FULL_SIZE      200
+/* A message that takes four blocks */
+#define FOUR_BLOCK_LEN    200000
+#else
 #define FS_FULL_BIG_COUNT 25
+#define FS_FULL_SIZE      100
+#define FOUR_BLOCK_LEN    BIG_LEN
+#endif
+
+/* Save the message `idx` of FOUR_BLOCK_LEN bytes, one second after the
+ * previous */
+static int save_four_blocks(int idx, hio_spool_id *id)
+{
+	memset(m_huge, idx, FOUR_BLOCK_LEN);
+	g_stub_rtc_ts = TS_BASE_S + idx;
+	return hio_spool_save(m_huge, FOUR_BLOCK_LEN, id);
+}
 
 ZTEST(hio_spool, test_fs_full_drops_oldest)
 {
-	hio_spool_id ids[40];
+	hio_spool_id ids[FS_FULL_BIG_COUNT + 15];
 	struct hio_buf buf;
 	int prev = 0;
 	bool full = false;
 
-	g_hio_spool_config.size = 100;
+	g_hio_spool_config.size = FS_FULL_SIZE;
 
 	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
 		zassert_ok(save_big(BIG_LEN, i, &ids[i]), "save %d", i);
@@ -951,10 +1043,10 @@ ZTEST(hio_spool, test_fs_full_drop_new_enospc)
 	int saved = 0;
 	int ret;
 
-	g_hio_spool_config.size = 100;
+	g_hio_spool_config.size = FS_FULL_SIZE;
 	g_hio_spool_config.on_full = HIO_SPOOL_ON_FULL_DROP_NEW;
 
-	for (int i = 0; i < 40; i++) {
+	for (int i = 0; i < FS_FULL_BIG_COUNT + 15; i++) {
 		ret = save_big(BIG_LEN, i, i ? NULL : &first);
 		if (ret) {
 			break;
@@ -974,7 +1066,7 @@ ZTEST(hio_spool, test_fs_full_drop_new_enospc)
 
 ZTEST(hio_spool, test_fs_full_multi_drop)
 {
-	static hio_spool_id ids[100];
+	static hio_spool_id ids[FS_FULL_SIZE];
 	int saved;
 	int ret;
 
@@ -993,7 +1085,7 @@ ZTEST(hio_spool, test_fs_full_multi_drop)
 
 	/* The big message needs four blocks, so four drops */
 	g_hio_spool_config.on_full = HIO_SPOOL_ON_FULL_DROP_OLDEST;
-	zassert_ok(save_big(BIG_LEN, saved, NULL));
+	zassert_ok(save_four_blocks(saved, NULL));
 	zassert_equal(count(), saved - 4 + 1);
 	zassert_equal(peek(), ids[4]);
 }
@@ -1049,9 +1141,9 @@ ZTEST(hio_spool, test_fs_full_inline_drop_stops)
 	/* Not even room for the data of the new message */
 	fill_fs();
 	zassert_ok(fs_statvfs("/lfs1", &st));
-	zassert_true(st.f_bfree < BIG_LEN / 4096, "%lu blocks free", (unsigned long)st.f_bfree);
+	zassert_true(st.f_bfree < 4, "%lu blocks free", (unsigned long)st.f_bfree);
 
-	zassert_equal(save_big(BIG_LEN, 10, NULL), -ENOSPC);
+	zassert_equal(save_four_blocks(10, NULL), -ENOSPC);
 	zassert_equal(count(), 2, "exactly one message should have been dropped");
 	zassert_equal(peek(), ids[1]);
 
@@ -1110,6 +1202,29 @@ ZTEST(hio_spool, test_fs_full_dir_drops_oldest)
 	zassert_ok(fs_unlink(FILLER_PATH));
 }
 
+ZTEST(hio_spool, test_failed_cleanup_rescans)
+{
+	hio_spool_id ids[3];
+	int scans;
+
+	save_abc(ids);
+	memset(m_huge, 0xaa, sizeof(m_huge));
+
+	/* The delete of the partial message fails - it stays, so the error must
+	 * not read as a clean -ENOSPC and the next call reads the storage */
+	g_hio_spool_config.on_full = HIO_SPOOL_ON_FULL_DROP_NEW;
+	g_stub_rtc_ts = TS_BASE_S + 10;
+	m_unlink_ret = -EIO;
+	zassert_equal(hio_spool_save(m_huge, sizeof(m_huge), NULL), -EIO);
+	zassert_equal(m_unlink_ret, 0, "the backend did not delete the partial message");
+	zassert_equal(count_files(), 4);
+
+	scans = m_scans;
+	zassert_equal(count(), 4);
+	zassert_equal(m_scans - scans, 1);
+	zassert_equal(peek(), ids[0]);
+}
+
 ZTEST(hio_spool, test_hundred_items)
 {
 	static hio_spool_id ids[100];
@@ -1162,6 +1277,471 @@ ZTEST(hio_spool, test_clear_keep_one)
 	/* Keeping a missing message removes everything */
 	zassert_ok(hio_spool_clear_keep(&ids[0]));
 	zassert_equal(count_files(), 0);
+}
+
+/* State cached in RAM ---------------------------------------------------------*/
+
+/* The cached count and oldest message against a fresh read of the storage */
+static void assert_cache_matches_storage(void)
+{
+	hio_spool_id cached_id = 0;
+	hio_spool_id id = 0;
+	int cached_count = count();
+	int cached_ret = hio_spool_peek(&cached_id);
+
+	forget_cache();
+
+	zassert_equal(count(), cached_count);
+	zassert_equal(hio_spool_peek(&id), cached_ret);
+	zassert_equal(id, cached_id);
+	zassert_equal(count_files(), cached_count);
+}
+
+ZTEST(hio_spool, test_peek_count_cached)
+{
+	hio_spool_id ids[3], id;
+	uint32_t reads;
+	int scans;
+
+	save_abc(ids);
+
+	/* The saves keep the state - no flash access */
+	reads = flash_reads();
+	zassert_equal(peek(), ids[0]);
+	zassert_equal(count(), 3);
+	zassert_equal(flash_reads() - reads, 0, "peek and count read the flash");
+
+	/* A delete of another message than the oldest keeps it */
+	zassert_ok(hio_spool_delete(ids[2]));
+	reads = flash_reads();
+	zassert_equal(peek(), ids[0]);
+	zassert_equal(count(), 2);
+	zassert_equal(flash_reads() - reads, 0);
+
+	/* The oldest deleted: the count stays, one scan finds the next oldest */
+	zassert_ok(hio_spool_delete(ids[0]));
+	reads = flash_reads();
+	zassert_equal(count(), 1);
+	zassert_equal(flash_reads() - reads, 0);
+
+	scans = m_scans;
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(m_scans - scans, 1);
+
+	reads = flash_reads();
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(flash_reads() - reads, 0);
+
+	/* An empty spool is known too */
+	zassert_ok(hio_spool_delete(ids[1]));
+	reads = flash_reads();
+	zassert_equal(hio_spool_peek(&id), -ENOENT);
+	zassert_equal(count(), 0);
+	zassert_equal(flash_reads() - reads, 0);
+}
+
+ZTEST(hio_spool, test_full_save_scans_once)
+{
+	hio_spool_id ids[3];
+	uint32_t reads;
+	int scans;
+
+	g_hio_spool_config.size = 4;
+	save_abc(ids);
+
+	/* Not full: the count and the newest message are known - no scan */
+	scans = m_scans;
+	reads = flash_reads();
+	g_stub_rtc_ts = TS_BASE_S + 3;
+	save("D", NULL);
+	zassert_equal(m_scans - scans, 0, "a save that drops nothing scanned");
+	TC_PRINT("save, not full: %u flash reads\n", flash_reads() - reads);
+
+	/* Full: the first drop knows the oldest message, every next one scans
+	 * once to find it */
+	for (int i = 4; i < 8; i++) {
+		scans = m_scans;
+		reads = flash_reads();
+		g_stub_rtc_ts = TS_BASE_S + i;
+		save("E", NULL);
+		zassert_true(m_scans - scans <= 1, "save %d: %d scans", i, m_scans - scans);
+		TC_PRINT("save %d, full: %d scans, %u flash reads\n", i, m_scans - scans,
+			 flash_reads() - reads);
+	}
+
+	zassert_equal(count(), 4);
+	zassert_equal(peek(), ID_BASE + 4000);
+	assert_cache_matches_storage();
+}
+
+ZTEST(hio_spool, test_cache_survives_external_change)
+{
+	hio_spool_id ids[3], id;
+	int64_t stored_at;
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_abc(ids);
+	zassert_equal(peek(), ids[0]);
+
+	/* The oldest message deleted behind the spool: peek still gives it,
+	 * its load fails and makes the spool read the storage again */
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-00-000Z"));
+	zassert_equal(peek(), ids[0]);
+	zassert_equal(hio_spool_load(ids[0], &buf), -ENOENT);
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(count(), 2);
+
+	/* A message added behind the spool shows after an error */
+	create_raw_file("2025-12-31T23-59-59-000Z", "early", 5);
+	zassert_equal(count(), 2);
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(hio_spool_get_stored_at(ID_MISSING, &stored_at), -ENOENT);
+	zassert_equal(count(), 3);
+	zassert_equal(peek(), ID_BASE - 1000);
+	assert_str_content(ID_BASE - 1000, "early");
+
+	/* A delete of a message older than the cached oldest one */
+	create_raw_file("2025-12-31T23-59-58-000Z", "earlier", 7);
+	zassert_ok(hio_spool_delete(ID_BASE - 2000));
+	zassert_equal(count(), 3);
+	zassert_equal(peek(), ID_BASE - 1000);
+
+	/* pop of the cached oldest message deleted behind the spool takes the
+	 * next one (its -ENOENT would mean an empty spool) */
+	zassert_ok(fs_unlink(DIR_SPOOL "/2025-12-31T23-59-59-000Z"));
+	zassert_ok(hio_spool_pop(&buf, &id));
+	zassert_equal(id, ids[1]);
+	zassert_mem_equal(hio_buf_get_mem(&buf), "B", 1);
+	zassert_equal(count(), 1);
+	assert_cache_matches_storage();
+}
+
+ZTEST(hio_spool, test_missing_old_id_keeps_cache)
+{
+	hio_spool_id ids[3];
+	int64_t stored_at;
+	int calls = 0;
+	int scans;
+	HIO_BUF_DEFINE(buf, 64);
+
+	g_hio_spool_config.size = 2;
+	save_abc(ids);
+	zassert_equal(peek(), ids[1]);
+
+	/* The sender still holds the message the save dropped: its -ENOENT is
+	 * what the cache says - no scan */
+	scans = m_scans;
+	zassert_equal(hio_spool_load(ids[0], &buf), -ENOENT);
+	zassert_equal(hio_spool_load_cb(ids[0], count_chunk, &calls), -ENOENT);
+	zassert_equal(hio_spool_get_stored_at(ids[0], &stored_at), -ENOENT);
+	zassert_equal(hio_spool_delete(ids[0]), -ENOENT);
+	zassert_equal(count(), 2);
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(m_scans - scans, 0);
+
+	/* The same while the oldest message is not known */
+	zassert_ok(hio_spool_delete(ids[1]));
+	zassert_equal(hio_spool_delete(ids[1]), -ENOENT);
+	zassert_equal(hio_spool_delete(ids[0]), -ENOENT);
+	zassert_equal(count(), 1);
+	zassert_equal(m_scans - scans, 0);
+	zassert_equal(peek(), ids[2]);
+
+	/* A missing message the cache counts still makes it scan */
+	scans = m_scans;
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-02-000Z"));
+	zassert_equal(hio_spool_delete(ids[2]), -ENOENT);
+	zassert_equal(count(), 0);
+	zassert_equal(m_scans - scans, 1);
+}
+
+ZTEST(hio_spool, test_id_grows_after_drain)
+{
+	hio_spool_id a, b, c, d, id;
+	HIO_BUF_DEFINE(buf, 64);
+
+	g_stub_rtc_ts = TS_BASE_S + 10;
+	save("A", &a);
+	zassert_ok(hio_spool_delete(a));
+
+	/* The same second on an empty spool */
+	save("B", &b);
+	zassert_true(b > a, "the identifier of a deleted message came back");
+
+	/* The clock steps back over an empty spool */
+	zassert_ok(hio_spool_pop(&buf, &id));
+	g_stub_rtc_ts = TS_BASE_S;
+	save("C", &c);
+	zassert_true(c > b);
+
+	zassert_ok(hio_spool_clear());
+	save("D", &d);
+	zassert_true(d > c);
+
+	/* A late delete of a message long gone must not hit another one */
+	zassert_equal(hio_spool_delete(a), -ENOENT);
+	zassert_equal(count(), 1);
+	assert_cache_matches_storage();
+}
+
+ZTEST(hio_spool, test_id_grows_after_invalidation)
+{
+	hio_spool_id a, b;
+
+	g_stub_rtc_ts = TS_BASE_S + 10;
+	save("A", &a);
+	zassert_ok(hio_spool_delete(a));
+
+	/* A delete the cache cannot explain invalidates it, the spool is empty */
+	zassert_equal(hio_spool_delete(a + 1000), -ENOENT);
+
+	/* The clock steps back: the rescan must not bring the identifier of the
+	 * deleted message back */
+	g_stub_rtc_ts = TS_BASE_S;
+	save("B", &b);
+	zassert_true(b > a, "the identifier of a deleted message came back");
+	assert_cache_matches_storage();
+}
+
+ZTEST(hio_spool, test_delete_below_unknown_oldest)
+{
+	hio_spool_id ids[3];
+
+	save_abc(ids);
+	zassert_ok(hio_spool_delete(ids[0]));
+
+	/* The oldest message is not known now; a message older than the
+	 * deleted one was added behind the spool - its delete is none of the
+	 * counted messages */
+	create_raw_file("2025-12-31T23-59-59-000Z", "early", 5);
+	zassert_ok(hio_spool_delete(ID_BASE - 1000));
+	zassert_equal(count(), 2);
+	zassert_equal(peek(), ids[1]);
+}
+
+ZTEST(hio_spool, test_pop_scan_error_clears_id)
+{
+	hio_spool_id id = 123;
+	HIO_BUF_DEFINE(buf, 64);
+
+	save("A", NULL);
+	forget_cache();
+
+	m_scan_ret = -EIO;
+	zassert_equal(hio_spool_pop(&buf, &id), -EIO);
+	zassert_equal(id, 0);
+	zassert_equal(hio_buf_get_used(&buf), 0);
+	zassert_equal(count(), 1);
+}
+
+ZTEST(hio_spool, test_load_cb_error_keeps_cache)
+{
+	static struct chunks c;
+	hio_spool_id id;
+	int scans;
+
+	memset(&c, 0, sizeof(c));
+	c.fail_at = 2;
+
+	zassert_ok(save_big(sizeof(c.data), 7, &id));
+
+	/* A failed callback (e.g. a send while offline) is no storage error */
+	scans = m_scans;
+	zassert_equal(hio_spool_load_cb(id, collect_chunk, &c), -EIO);
+	zassert_equal(count(), 1);
+	zassert_equal(peek(), id);
+	zassert_equal(m_scans - scans, 0);
+}
+
+ZTEST(hio_spool, test_cache_after_clear_keep)
+{
+	hio_spool_id ids[3], id;
+	int scans;
+
+	save_abc(ids);
+
+	scans = m_scans;
+	zassert_ok(hio_spool_clear_keep(&ids[1]));
+	zassert_equal(count(), 1);
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(m_scans - scans, 0, "clear_keep sets the state");
+
+	/* The identifier of the deleted newest message does not come back */
+	save("D", &id);
+	zassert_equal(id, ids[2] + 1);
+	assert_cache_matches_storage();
+
+	/* Keeping a missing message empties the spool */
+	scans = m_scans;
+	zassert_ok(hio_spool_clear_keep(&ids[0]));
+	zassert_equal(count(), 0);
+	zassert_equal(hio_spool_peek(&id), -ENOENT);
+	zassert_equal(m_scans - scans, 0);
+	assert_cache_matches_storage();
+
+	zassert_ok(hio_spool_clear());
+	zassert_equal(count(), 0);
+	assert_cache_matches_storage();
+}
+
+ZTEST(hio_spool, test_newest_kept_after_delete)
+{
+	hio_spool_id id_a, id_b, id_c;
+
+	g_stub_rtc_ts = TS_BASE_S + 10;
+	save("A", &id_a);
+	save("B", &id_b);
+	zassert_ok(hio_spool_delete(id_b));
+
+	/* The clock steps back - B's identifier must not come back (an export
+	 * past B would skip the new message) */
+	g_stub_rtc_ts = TS_BASE_S;
+	save("C", &id_c);
+	zassert_equal(id_c, id_b + 1);
+}
+
+ZTEST(hio_spool, test_cache_matches_storage)
+{
+	hio_spool_id ids[8], id;
+	HIO_BUF_DEFINE(buf, 64);
+
+	g_hio_spool_config.size = 5;
+
+	/* The sixth save drops ids[0] */
+	for (int i = 0; i < 6; i++) {
+		g_stub_rtc_ts = TS_BASE_S + i;
+		save("msg", &ids[i]);
+		assert_cache_matches_storage();
+	}
+
+	/* A middle, the oldest, the newest message */
+	zassert_ok(hio_spool_delete(ids[3]));
+	assert_cache_matches_storage();
+	zassert_ok(hio_spool_delete(ids[1]));
+	assert_cache_matches_storage();
+	zassert_ok(hio_spool_delete(ids[5]));
+	assert_cache_matches_storage();
+
+	/* pop of ids[2] */
+	zassert_ok(hio_spool_pop(&buf, &id));
+	zassert_equal(id, ids[2]);
+	assert_cache_matches_storage();
+
+	/* Two drops in a row: the second one finds the oldest by a scan */
+	for (int i = 5; i < 8; i++) {
+		g_stub_rtc_ts = TS_BASE_S + i;
+		save("msg", &ids[i]);
+	}
+	g_hio_spool_config.size = 4;
+	save("msg", NULL);
+	save("msg", NULL);
+	zassert_equal(count(), 4);
+	zassert_equal(peek(), ids[6]);
+	assert_cache_matches_storage();
+
+	/* A lowered size drops more than one */
+	g_hio_spool_config.size = 2;
+	save("msg", NULL);
+	zassert_equal(count(), 2);
+	assert_cache_matches_storage();
+
+	/* Down to empty */
+	for (int i = 0; i < 2; i++) {
+		zassert_ok(hio_spool_pop(&buf, &id));
+		assert_cache_matches_storage();
+	}
+	zassert_equal(count(), 0);
+}
+
+/* Write-ahead churn: COST_KEPT messages wait while every new one is saved and
+ * deleted again after it is sent */
+#define COST_KEPT       9
+#define COST_CYCLES     1000
+#define COST_SCAN_EVERY 100
+
+struct cost {
+	uint32_t min;
+	uint32_t max;
+	uint64_t sum;
+	int n;
+};
+
+static void cost_add(struct cost *c, uint32_t reads)
+{
+	c->min = c->n ? MIN(c->min, reads) : reads;
+	c->max = MAX(c->max, reads);
+	c->sum += reads;
+	c->n++;
+}
+
+static void cost_print(const char *what, const struct cost *c)
+{
+	TC_PRINT("%s: flash reads min %u, avg %u, max %u (%d samples)\n", what, c->min,
+		 c->n ? (uint32_t)(c->sum / c->n) : 0, c->max, c->n);
+}
+
+ZTEST(hio_spool, test_scan_cost_block64k)
+{
+	static struct cost save_cost, peek_cost, count_cost, delete_cost, scan_cost;
+	hio_spool_id id;
+	uint32_t reads;
+	int scans;
+	int save_scans = 0;
+
+	if (!BLOCK64K) {
+		ztest_test_skip();
+	}
+
+	memset(&save_cost, 0, sizeof(save_cost));
+	memset(&peek_cost, 0, sizeof(peek_cost));
+	memset(&count_cost, 0, sizeof(count_cost));
+	memset(&delete_cost, 0, sizeof(delete_cost));
+	memset(&scan_cost, 0, sizeof(scan_cost));
+
+	for (int i = 0; i < COST_KEPT; i++) {
+		zassert_ok(save_big(BLOCK_LEN, i, NULL));
+	}
+
+	for (int c = 0; c < COST_CYCLES; c++) {
+		scans = m_scans;
+		reads = flash_reads();
+		zassert_ok(save_big(BLOCK_LEN, COST_KEPT + c, &id));
+		cost_add(&save_cost, flash_reads() - reads);
+		save_scans += m_scans - scans;
+
+		reads = flash_reads();
+		zassert_equal(peek(), ID_BASE);
+		cost_add(&peek_cost, flash_reads() - reads);
+
+		reads = flash_reads();
+		zassert_equal(count(), COST_KEPT + 1);
+		cost_add(&count_cost, flash_reads() - reads);
+
+		/* What one scan of COST_KEPT + 1 messages costs by now */
+		if (c % COST_SCAN_EVERY == COST_SCAN_EVERY - 1) {
+			forget_cache();
+			reads = flash_reads();
+			zassert_equal(count(), COST_KEPT + 1);
+			cost_add(&scan_cost, flash_reads() - reads);
+		}
+
+		reads = flash_reads();
+		zassert_ok(hio_spool_delete(id));
+		cost_add(&delete_cost, flash_reads() - reads);
+	}
+
+	TC_PRINT("%d kept messages, %d save+delete cycles of %d B, 64 KiB blocks\n", COST_KEPT,
+		 COST_CYCLES, BLOCK_LEN);
+	cost_print("save", &save_cost);
+	cost_print("peek", &peek_cost);
+	cost_print("count", &count_cost);
+	cost_print("delete", &delete_cost);
+	cost_print("one scan", &scan_cost);
+	TC_PRINT("scans in the saves: %d\n", save_scans);
+
+	zassert_equal(peek_cost.max, 0, "peek read the flash");
+	zassert_equal(count_cost.max, 0, "count read the flash");
+	zassert_equal(save_scans, 0, "a save scanned");
 }
 
 ZTEST_SUITE(hio_spool, NULL, setup, before, NULL, NULL);

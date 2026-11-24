@@ -55,3 +55,9 @@ target_sources(app PRIVATE
 set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool_littlefs.c PROPERTIES
 	COMPILE_OPTIONS "-Dfs_unlink(path)=test_fs_unlink(path)"
 )
+
+# The front-end calls the directory scan through test_backend_scan() in
+# src/test_spool.c, which counts the scans
+set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool.c PROPERTIES
+	COMPILE_OPTIONS "-Dhio_spool_backend_scan(scan)=test_backend_scan(scan)"
+)

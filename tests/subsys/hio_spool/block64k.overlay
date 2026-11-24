@@ -1,0 +1,27 @@
+/*
+ * Copyright (c) 2026 HARDWARIO a.s.
+ *
+ * SPDX-License-Identifier: LicenseRef-HARDWARIO-5-Clause
+ */
+
+/*
+ * The LittleFS geometry of wimber: the MX25R64 erased in 64 KiB blocks
+ * (CONFIG_SPI_NOR_FLASH_LAYOUT_PAGE_SIZE=65536) and the 0x720000 partition
+ * littlefs_storage, placed above the partitions of native_sim
+ */
+
+&flashcontroller0 {
+	reg = <0x00000000 DT_SIZE_M(16)>;
+};
+
+&flash0 {
+	erase-block-size = <65536>;
+	reg = <0x00000000 DT_SIZE_M(16)>;
+
+	partitions {
+		spool_lfs_partition: partition@800000 {
+			label = "spool_lfs";
+			reg = <0x00800000 0x00720000>;
+		};
+	};
+};
