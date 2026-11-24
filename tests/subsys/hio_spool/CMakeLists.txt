@@ -1,0 +1,57 @@
+#
+# Copyright (c) 2026 HARDWARIO a.s.
+#
+# SPDX-License-Identifier: LicenseRef-HARDWARIO-5-Clause
+#
+
+cmake_minimum_required(VERSION 3.20.0)
+
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+
+project(test)
+
+# Kconfig of the hio_spool subsystem is not enabled here (sources are compiled
+# manually), so the symbols the sources need are defined on the command line.
+add_compile_definitions(
+	CONFIG_HIO_SPOOL_LOG_LEVEL=4
+	CONFIG_HIO_SPOOL_LITTLEFS_DIR="/lfs1/spool"
+	CONFIG_HIO_SPOOL_INIT_PRIORITY=1
+	CONFIG_HIO_CONFIG_INIT_PRIORITY=0
+)
+
+# The config defaults of the second configuration (kconfig_defaults), checked
+# by test_config_items
+if(NOT DEFINED TEST_DEFAULTS)
+  set(TEST_DEFAULTS 0)
+endif()
+add_compile_definitions(TEST_DEFAULTS=${TEST_DEFAULTS})
+if(TEST_DEFAULTS)
+  add_compile_definitions(
+	CONFIG_HIO_SPOOL_DEFAULT_SIZE=5
+	CONFIG_HIO_SPOOL_DEFAULT_ON_FULL_DROP_NEW=1
+  )
+else()
+  add_compile_definitions(
+	CONFIG_HIO_SPOOL_DEFAULT_SIZE=10
+	CONFIG_HIO_SPOOL_DEFAULT_ON_FULL_DROP_OLDEST=1
+  )
+endif()
+
+set(HIO_SPOOL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../subsys/hio_spool)
+
+# The real spool over a real LittleFS on the flash simulator; only the RTC and
+# the config registration are stubbed (src/stubs.c)
+include_directories(${HIO_SPOOL_DIR})
+target_sources(app PRIVATE
+	${HIO_SPOOL_DIR}/hio_spool.c
+	${HIO_SPOOL_DIR}/hio_spool_config.c
+	${HIO_SPOOL_DIR}/hio_spool_littlefs.c
+	src/stubs.c
+	src/test_spool.c
+)
+
+# The backend deletes through test_fs_unlink() in src/test_spool.c, which can
+# fail a delete
+set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool_littlefs.c PROPERTIES
+	COMPILE_OPTIONS "-Dfs_unlink(path)=test_fs_unlink(path)"
+)

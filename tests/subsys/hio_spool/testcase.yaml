@@ -1,0 +1,15 @@
+tests:
+  hio_spool.core:
+    tags: hio hio_spool
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim
+  # The same tests with other config defaults (size 5, on-full drop-new)
+  hio_spool.kconfig_defaults:
+    tags: hio hio_spool
+    extra_args: TEST_DEFAULTS=1
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim

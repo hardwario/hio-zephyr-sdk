@@ -1,0 +1,481 @@
+/*
+ * Copyright (c) 2026 HARDWARIO a.s.
+ *
+ * SPDX-License-Identifier: LicenseRef-HARDWARIO-5-Clause
+ */
+
+#include "hio_spool_backend.h"
+
+/* HIO includes */
+#include <hio/hio_buf.h>
+#include <hio/hio_rtc.h>
+#include <hio/hio_spool.h>
+
+/* Zephyr includes */
+#include <zephyr/fs/fs.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+
+/* Standard includes */
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+LOG_MODULE_REGISTER(hio_spool_littlefs, CONFIG_HIO_SPOOL_LOG_LEVEL);
+
+/*
+ * LittleFS spool backend (port of the CHESTER ctr_cloud_spool_littlefs.c).
+ * One file per message, the file holds the message as is. The message
+ * identifier is the UTC timestamp in milliseconds; the file name is derived
+ * from it deterministically (YYYY-MM-DDTHH-MM-SS-mmmZ), so id <-> file name
+ * conversion needs no lookup table and the files of a CHESTER spool stay
+ * readable. Only a name that converts to an identifier and back to itself is
+ * a message; other files in the directory are foreign and skipped.
+ */
+
+#define DIR_SPOOL CONFIG_HIO_SPOOL_LITTLEFS_DIR
+
+/* "YYYY-MM-DDTHH-MM-SS-mmmZ" with the terminating NUL */
+#define FILENAME_SIZE 32
+
+/* DIR_SPOOL, '/' and the file name (the NUL of DIR_SPOOL makes room for '/') */
+#define FILEPATH_SIZE (sizeof(DIR_SPOOL) + FILENAME_SIZE)
+
+#define SECONDS_PER_DAY 86400
+
+/* Days since 1970-01-01 of a proleptic Gregorian date, year >= 1970 (Howard
+ * Hinnant's days_from_civil) */
+static uint64_t days_from_civil(unsigned int y, unsigned int m, unsigned int d)
+{
+	y -= m <= 2;
+	unsigned int era = y / 400;
+	unsigned int yoe = y - era * 400;
+	unsigned int doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+	unsigned int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+	return (uint64_t)era * 146097 + doe - 719468;
+}
+
+/* Proleptic Gregorian date of a day since 1970-01-01 (Howard Hinnant's
+ * civil_from_days); no time_t, so the target and native_sim (32-bit time_t
+ * with the host libc) convert the same */
+static void civil_from_days(uint64_t days, uint64_t *y, unsigned int *m, unsigned int *d)
+{
+	days += 719468;
+	uint64_t era = days / 146097;
+	unsigned int doe = days - era * 146097;
+	unsigned int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	unsigned int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	unsigned int mp = (5 * doy + 2) / 153;
+
+	*d = doy - (153 * mp + 2) / 5 + 1;
+	*m = mp < 10 ? mp + 3 : mp - 9;
+	*y = era * 400 + yoe + (*m <= 2);
+}
+
+static void make_filename(hio_spool_id id, char *name, size_t name_size)
+{
+	uint64_t ts = id / 1000;
+	unsigned int sec = ts % SECONDS_PER_DAY;
+	uint64_t y;
+	unsigned int m, d;
+	civil_from_days(ts / SECONDS_PER_DAY, &y, &m, &d);
+
+	/* ISO-8601-like name (dashes instead of colons), milliseconds avoid
+	 * same-second collisions; the modulo operations bound the field widths
+	 * for -Wformat-truncation (a year beyond 9999 does not convert back) */
+	snprintf(name, name_size, "%04u-%02u-%02uT%02u-%02u-%02u-%03uZ", (unsigned int)(y % 10000),
+		 m % 100, d % 100, (sec / 3600) % 100, (sec / 60) % 60, sec % 60,
+		 (unsigned int)(id % 1000));
+}
+
+/* Identifier of a message file name; a name that does not convert back to
+ * itself (e.g. a missing 'Z', a suffix, a field without leading zeros, an
+ * invalid date) is a foreign file */
+static __noinline int name_to_id(const char *name, hio_spool_id *id)
+{
+	int y, m, d, hh, mm, ss, ms;
+
+	if (sscanf(name, "%4d-%2d-%2dT%2d-%2d-%2d-%3dZ", &y, &m, &d, &hh, &mm, &ss, &ms) != 7) {
+		return -EINVAL;
+	}
+
+	/* Keeps the arithmetic below in range; the back-check rejects the rest */
+	if (y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 ||
+	    mm > 59 || ss < 0 || ss > 59 || ms < 0) {
+		return -EINVAL;
+	}
+
+	uint64_t ts = days_from_civil(y, m, d) * SECONDS_PER_DAY + hh * 3600 + mm * 60 + ss;
+	hio_spool_id parsed = ts * 1000 + ms;
+
+	char canonical[FILENAME_SIZE];
+	make_filename(parsed, canonical, sizeof(canonical));
+	if (strcmp(name, canonical)) {
+		return -EINVAL;
+	}
+
+	*id = parsed;
+
+	return 0;
+}
+
+/* Path of the message file; an identifier whose name does not convert back
+ * to it (it would alias another identifier) names no message. Out of line
+ * (like the helpers below), so its buffers are off the stack while LittleFS
+ * runs. */
+static __noinline int make_filepath(hio_spool_id id, char *path, size_t path_size)
+{
+	char name[FILENAME_SIZE];
+	make_filename(id, name, sizeof(name));
+
+	hio_spool_id back;
+	if (name_to_id(name, &back) || back != id) {
+		LOG_WRN("Invalid identifier: %llu", (unsigned long long)id);
+		return -ENOENT;
+	}
+
+	snprintf(path, path_size, DIR_SPOOL "/%s", name);
+
+	return 0;
+}
+
+static int ensure_dir(struct fs_dirent *entry)
+{
+	int ret;
+
+	ret = fs_stat(DIR_SPOOL, entry);
+	if (!ret && entry->type == FS_DIR_ENTRY_DIR) {
+		return 0;
+	}
+
+	ret = fs_mkdir(DIR_SPOOL);
+	if (ret) {
+		LOG_ERR("Call `fs_mkdir` failed: %d", ret);
+		return ret;
+	}
+
+	LOG_INF("Created directory " DIR_SPOOL);
+
+	return 0;
+}
+
+int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
+{
+	int ret;
+	struct fs_dir_t dir;
+	struct fs_dirent entry;
+
+	memset(scan, 0, sizeof(*scan));
+
+	fs_dir_t_init(&dir);
+
+	/* A missing directory is an empty spool */
+	ret = fs_opendir(&dir, DIR_SPOOL);
+	if (ret == -ENOENT) {
+		return 0;
+	} else if (ret < 0) {
+		LOG_ERR("Call `fs_opendir` failed: %d", ret);
+		return ret;
+	}
+
+	for (;;) {
+		ret = fs_readdir(&dir, &entry);
+		if (ret < 0) {
+			LOG_ERR("Call `fs_readdir` failed: %d", ret);
+			break;
+		}
+
+		if (!entry.name[0]) {
+			break;
+		}
+
+		if (entry.type != FS_DIR_ENTRY_FILE) {
+			continue;
+		}
+
+		hio_spool_id id;
+		if (name_to_id(entry.name, &id)) {
+			LOG_WRN("Skipping foreign file: %s", entry.name);
+			continue;
+		}
+
+		/* readdir order is not sorted */
+		if (!scan->count || id < scan->oldest) {
+			scan->oldest = id;
+		}
+
+		if (!scan->count || id > scan->newest) {
+			scan->newest = id;
+		}
+
+		scan->count++;
+	}
+
+	fs_closedir(&dir);
+
+	return ret;
+}
+
+/* Identifier and path of a new message */
+static __noinline int new_filepath(const hio_spool_id *newest, hio_spool_id *id, char *path,
+				   size_t path_size)
+{
+	int ret;
+	struct fs_dirent entry;
+
+	ret = ensure_dir(&entry);
+	if (ret) {
+		return ret;
+	}
+
+	int64_t ts;
+	ret = hio_rtc_get_ts(&ts);
+	if (ret) {
+		LOG_ERR("Call `hio_rtc_get_ts` failed: %d", ret);
+		return ret;
+	}
+
+	hio_spool_id next = ts > 0 ? (hio_spool_id)ts * 1000 : 0;
+
+	/* The RTC has a 1 s resolution, steps back on a time sync and restarts
+	 * from 1970 after a reset without one - the new message must still sort
+	 * after every stored one (the oldest message stays the one to drop) */
+	if (newest && *newest + 1 > next) {
+		next = *newest + 1;
+	}
+
+	ret = make_filepath(next, path, path_size);
+	if (ret) {
+		return -ERANGE;
+	}
+
+	/* Cannot exist (the identifier is above the newest one) unless the
+	 * directory changed behind the spool - never overwrite a message */
+	ret = fs_stat(path, &entry);
+	if (!ret) {
+		LOG_ERR("File %s already exists", path);
+		return -EEXIST;
+	} else if (ret != -ENOENT) {
+		LOG_ERR("Call `fs_stat` failed: %d", ret);
+		return ret;
+	}
+
+	*id = next;
+
+	return 0;
+}
+
+int hio_spool_backend_save(const void *buf, size_t len, const hio_spool_id *newest,
+			   hio_spool_id *id)
+{
+	int ret;
+	struct fs_file_t file;
+
+	hio_spool_id next;
+	char filepath[FILEPATH_SIZE];
+	ret = new_filepath(newest, &next, filepath, sizeof(filepath));
+	if (ret) {
+		return ret;
+	}
+
+	fs_file_t_init(&file);
+
+	ret = fs_open(&file, filepath, FS_O_CREATE | FS_O_WRITE);
+	if (ret < 0) {
+		LOG_ERR("Call `fs_open` failed: %d", ret);
+		return ret;
+	}
+
+	ssize_t written = fs_write(&file, buf, len);
+	if (written < 0) {
+		LOG_ERR("Call `fs_write` failed: %d", (int)written);
+		ret = written;
+	} else if ((size_t)written < len) {
+		LOG_ERR("Incomplete write (%d of %u bytes)", (int)written, (unsigned int)len);
+		ret = -ENOSPC;
+	} else {
+		ret = 0;
+	}
+
+	/* LittleFS commits the data on close - its result matters too */
+	int res = fs_close(&file);
+	if (res < 0) {
+		LOG_ERR("Call `fs_close` failed: %d", res);
+		if (!ret) {
+			ret = res;
+		}
+	}
+
+	if (ret) {
+		/* Do not leave a partial message behind - it would be sent as a
+		 * corrupted frame (or, when empty, dropped only on the next drain) */
+		res = fs_unlink(filepath);
+		if (res < 0) {
+			/* It stays - not a clean -ENOSPC */
+			LOG_ERR("Call `fs_unlink` failed: %d", res);
+			return -EIO;
+		}
+
+		return ret;
+	}
+
+	if (id) {
+		*id = next;
+	}
+
+	LOG_INF("Stored %u bytes to %s", (unsigned int)len, filepath);
+
+	return 0;
+}
+
+static __noinline int get_file_size(const char *path, size_t *size)
+{
+	int ret;
+	struct fs_dirent entry;
+
+	ret = fs_stat(path, &entry);
+	if (ret < 0) {
+		LOG_ERR("Call `fs_stat` failed: %d", ret);
+		return ret;
+	}
+
+	*size = entry.size;
+
+	return 0;
+}
+
+int hio_spool_backend_load(hio_spool_id id, struct hio_buf *buf)
+{
+	int ret;
+	struct fs_file_t file;
+
+	char filepath[FILEPATH_SIZE];
+	ret = make_filepath(id, filepath, sizeof(filepath));
+	if (ret) {
+		return ret;
+	}
+
+	size_t size;
+	ret = get_file_size(filepath, &size);
+	if (ret) {
+		return ret;
+	}
+
+	/* An empty file (power loss between create and close) holds no frame, a
+	 * file bigger than the buffer would be sent truncated */
+	if (!size) {
+		LOG_ERR("Empty file %s", filepath);
+		return -ENODATA;
+	}
+
+	if (size > hio_buf_get_free(buf)) {
+		LOG_ERR("File %s does not fit the buffer (%u > %u bytes)", filepath,
+			(unsigned int)size, (unsigned int)hio_buf_get_free(buf));
+		return -EFBIG;
+	}
+
+	fs_file_t_init(&file);
+
+	ret = fs_open(&file, filepath, FS_O_READ);
+	if (ret < 0) {
+		LOG_ERR("Call `fs_open` failed: %d", ret);
+		return ret;
+	}
+
+	size_t used = hio_buf_get_used(buf);
+
+	ssize_t len = fs_read(&file, hio_buf_get_mem(buf) + used, size);
+
+	fs_close(&file);
+
+	if (len < 0) {
+		LOG_ERR("Call `fs_read` failed: %d", (int)len);
+		return len;
+	} else if ((size_t)len != size) {
+		LOG_ERR("Incomplete read (%d of %u bytes)", (int)len, (unsigned int)size);
+		return -EIO;
+	}
+
+	ret = hio_buf_seek(buf, used + len);
+	if (ret) {
+		LOG_ERR("Call `hio_buf_seek` failed: %d", ret);
+		return ret;
+	}
+
+	LOG_INF("Loaded %u bytes from %s", (unsigned int)len, filepath);
+
+	return 0;
+}
+
+int hio_spool_backend_delete(hio_spool_id id)
+{
+	int ret;
+
+	char filepath[FILEPATH_SIZE];
+	ret = make_filepath(id, filepath, sizeof(filepath));
+	if (ret) {
+		return ret;
+	}
+
+	ret = fs_unlink(filepath);
+	if (ret < 0) {
+		LOG_ERR("Call `fs_unlink` failed: %d", ret);
+		return ret;
+	}
+
+	LOG_INF("Deleted %s", filepath);
+
+	return 0;
+}
+
+int hio_spool_backend_clear(void)
+{
+	int ret;
+	struct fs_dir_t dir;
+	struct fs_dirent entry;
+	char filepath[sizeof(DIR_SPOOL) + sizeof(entry.name)];
+
+	fs_dir_t_init(&dir);
+
+	ret = fs_opendir(&dir, DIR_SPOOL);
+	if (ret == -ENOENT) {
+		return 0;
+	} else if (ret < 0) {
+		LOG_ERR("Call `fs_opendir` failed: %d", ret);
+		return ret;
+	}
+
+	/* Delete directly by directory listing so that foreign files are
+	 * removed as well */
+	for (;;) {
+		ret = fs_readdir(&dir, &entry);
+		if (ret < 0) {
+			LOG_ERR("Call `fs_readdir` failed: %d", ret);
+			break;
+		}
+
+		if (!entry.name[0]) {
+			break;
+		}
+
+		if (entry.type != FS_DIR_ENTRY_FILE) {
+			continue;
+		}
+
+		snprintf(filepath, sizeof(filepath), DIR_SPOOL "/%s", entry.name);
+
+		ret = fs_unlink(filepath);
+		if (ret < 0) {
+			LOG_ERR("Call `fs_unlink` failed: %d", ret);
+			break;
+		}
+
+		LOG_INF("Deleted %s", filepath);
+	}
+
+	fs_closedir(&dir);
+
+	return ret;
+}

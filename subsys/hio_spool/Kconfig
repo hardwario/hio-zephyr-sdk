@@ -1,0 +1,63 @@
+config HIO_SPOOL
+	bool "HIO_SPOOL"
+	depends on HIO_CONFIG && HIO_RTC
+	select HIO_BUF
+	help
+	  Persistent queue of outgoing messages (one global instance), sized by
+	  the `size` item of the `spool` config module.
+
+if HIO_SPOOL
+
+choice HIO_SPOOL_BACKEND
+	prompt "Spool storage backend"
+	default HIO_SPOOL_BACKEND_LITTLEFS
+
+# Not "select FILE_SYSTEM": HIO_RTC depends on SHELL, which closes a Kconfig
+# dependency loop through FLASH and FILE_SYSTEM
+config HIO_SPOOL_BACKEND_LITTLEFS
+	bool "LittleFS"
+	depends on FILE_SYSTEM_LITTLEFS
+	help
+	  One file per message in HIO_SPOOL_LITTLEFS_DIR. The application enables
+	  LittleFS and mounts the file system.
+
+endchoice
+
+config HIO_SPOOL_LITTLEFS_DIR
+	string "Spool directory"
+	default "/lfs1/spool"
+	depends on HIO_SPOOL_BACKEND_LITTLEFS
+
+config HIO_SPOOL_DEFAULT_SIZE
+	int "Default maximum number of stored messages"
+	default 10
+	range 0 100
+	help
+	  Default of the `size` config item; 0 disables the spool.
+
+choice HIO_SPOOL_DEFAULT_ON_FULL
+	prompt "Default policy when the spool is full"
+	default HIO_SPOOL_DEFAULT_ON_FULL_DROP_OLDEST
+	help
+	  Default of the `on-full` config item.
+
+config HIO_SPOOL_DEFAULT_ON_FULL_DROP_OLDEST
+	bool "drop-oldest"
+
+config HIO_SPOOL_DEFAULT_ON_FULL_DROP_NEW
+	bool "drop-new"
+
+endchoice
+
+config HIO_SPOOL_INIT_PRIORITY
+	int "Initialization priority"
+	default 1
+	help
+	  Priority of the config registration (APPLICATION level), must be
+	  greater than HIO_CONFIG_INIT_PRIORITY.
+
+module = HIO_SPOOL
+module-str = HIO spool Subsystem
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # HIO_SPOOL
