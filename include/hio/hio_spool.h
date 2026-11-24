@@ -45,11 +45,28 @@ extern "C" {
 typedef uint64_t hio_spool_id;
 
 /**
+ * @brief Callback receiving a message in chunks, see hio_spool_load_cb().
+ *
+ * @return 0 to continue, a negative error code to stop the reading (returned
+ *         by hio_spool_load_cb()).
+ */
+typedef int (*hio_spool_chunk_cb)(const void *data, size_t len, void *user_data);
+
+/**
  * @brief Store one message.
  *
- * When the spool is full, the oldest message(s) are dropped to make room. A
- * failed save leaves nothing behind, unless the removal of the partial message
- * fails too (-EIO).
+ * The message is refused while the RTC is not set (before 2020-01-01), so
+ * that every stored message carries a valid time (hio_spool_get_stored_at());
+ * a refused save drops nothing.
+ *
+ * When the spool holds `size` messages, the `on-full` config item decides:
+ * `drop-oldest` drops the oldest message(s) to make room, `drop-new` refuses
+ * the new one. When the storage itself is full, `drop-oldest` drops the
+ * oldest message and retries, up to 8 times; it stops early when the spool is
+ * empty or when the save fails again after a drop that freed no storage (e.g.
+ * small messages LittleFS keeps in the directory metadata, or the storage
+ * filled by other files). A failed save leaves nothing behind, unless the
+ * removal of the partial message fails too (-EIO).
  *
  * @param buf Message data.
  * @param len Message length (> 0).
@@ -57,12 +74,15 @@ typedef uint64_t hio_spool_id;
  *
  * @retval 0 on success.
  * @retval -EINVAL @p buf is NULL or @p len is 0.
- * @retval -ENOSPC the spool is disabled (size 0) or the storage is full.
+ * @retval -EAGAIN the RTC is not set (time before 2020-01-01).
+ * @retval -ENOSPC the spool is disabled (size 0), the spool is full and
+ *                 `on-full` is `drop-new`, or the storage is full (also after
+ *                 the drops).
  * @retval -EEXIST the new identifier is taken (internal inconsistency: the
  *                 storage changed behind the spool).
  * @retval -EIO storage error, also a partial message that could not be
  *              removed (it stays stored, see hio_spool_load()).
- * @retval <0 other error.
+ * @retval <0 other error, e.g. from hio_rtc_get_ts().
  */
 int hio_spool_save(const void *buf, size_t len, hio_spool_id *id);
 
@@ -74,6 +94,18 @@ int hio_spool_save(const void *buf, size_t len, hio_spool_id *id);
  * @retval <0 other error.
  */
 int hio_spool_peek(hio_spool_id *id);
+
+/**
+ * @brief Get the identifier of the oldest message newer than @p after.
+ *
+ * @p after is only a bound: it does not need to name a stored message (0
+ * gives the oldest one).
+ *
+ * @retval 0 on success.
+ * @retval -ENOENT no message newer than @p after.
+ * @retval <0 other error.
+ */
+int hio_spool_read_after(hio_spool_id after, hio_spool_id *id);
 
 /**
  * @brief Append the message @p id at the current position of @p buf.
@@ -91,6 +123,35 @@ int hio_spool_peek(hio_spool_id *id);
 int hio_spool_load(hio_spool_id id, struct hio_buf *buf);
 
 /**
+ * @brief Read the message @p id in chunks of at most 128 bytes.
+ *
+ * The callback runs with the library mutex held and must not call any
+ * hio_spool function. A negative value from the callback stops the reading.
+ *
+ * @retval 0 on success.
+ * @retval -ENOENT no message @p id.
+ * @retval -ENODATA the message is empty.
+ * @retval <0 the error of the callback or other error.
+ */
+int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data);
+
+/**
+ * @brief Append the oldest message to @p buf and delete it, atomically.
+ *
+ * @p buf as with hio_spool_load(). On any error but -ENOENT, @p id holds the
+ * oldest message, which stays stored (0 when the storage could not be read),
+ * and @p buf is as before the call (also when the delete fails after a
+ * successful load).
+ *
+ * @retval 0 on success.
+ * @retval -ENOENT the spool is empty.
+ * @retval -ENODATA the oldest message is empty.
+ * @retval -EFBIG the oldest message does not fit the buffer.
+ * @retval <0 other error.
+ */
+int hio_spool_pop(struct hio_buf *buf, hio_spool_id *id);
+
+/**
  * @brief Delete the message @p id.
  *
  * @retval 0 on success.
@@ -106,8 +167,34 @@ int hio_spool_count(int *count);
 
 /**
  * @brief Delete all stored messages.
+ *
+ * Same as hio_spool_clear_keep(NULL).
  */
 int hio_spool_clear(void);
+
+/**
+ * @brief Delete all stored messages except @p keep.
+ *
+ * One pass over the storage; foreign files in the spool directory are
+ * deleted as well.
+ *
+ * @param keep Identifier of the message to keep (NULL = none; a missing
+ *             message keeps nothing).
+ */
+int hio_spool_clear_keep(const hio_spool_id *keep);
+
+/**
+ * @brief Get the time of the save of the message @p id.
+ *
+ * @param stored_at UTC time of the save [s]; later than the real one when the
+ *                  clock stepped back after an earlier save (identifiers keep
+ *                  growing).
+ *
+ * @retval 0 on success.
+ * @retval -ENOENT no message @p id.
+ * @retval <0 other error.
+ */
+int hio_spool_get_stored_at(hio_spool_id id, int64_t *stored_at);
 
 /**
  * @brief Get the configured maximum number of stored messages.

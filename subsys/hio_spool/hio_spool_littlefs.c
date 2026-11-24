@@ -8,7 +8,6 @@
 
 /* HIO includes */
 #include <hio/hio_buf.h>
-#include <hio/hio_rtc.h>
 #include <hio/hio_spool.h>
 
 /* Zephyr includes */
@@ -18,6 +17,7 @@
 
 /* Standard includes */
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +35,9 @@ LOG_MODULE_REGISTER(hio_spool_littlefs, CONFIG_HIO_SPOOL_LOG_LEVEL);
  */
 
 #define DIR_SPOOL CONFIG_HIO_SPOOL_LITTLEFS_DIR
+
+/* Chunk of hio_spool_backend_load_cb() on the stack */
+#define LOAD_CB_CHUNK_SIZE 128
 
 /* "YYYY-MM-DDTHH-MM-SS-mmmZ" with the terminating NUL */
 #define FILENAME_SIZE 32
@@ -161,13 +164,12 @@ static int ensure_dir(struct fs_dirent *entry)
 	return 0;
 }
 
-int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
+/* Call `cb` for every message in the directory (in no particular order) */
+static int walk(void (*cb)(hio_spool_id id, void *user_data), void *user_data)
 {
 	int ret;
 	struct fs_dir_t dir;
 	struct fs_dirent entry;
-
-	memset(scan, 0, sizeof(*scan));
 
 	fs_dir_t_init(&dir);
 
@@ -201,16 +203,7 @@ int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
 			continue;
 		}
 
-		/* readdir order is not sorted */
-		if (!scan->count || id < scan->oldest) {
-			scan->oldest = id;
-		}
-
-		if (!scan->count || id > scan->newest) {
-			scan->newest = id;
-		}
-
-		scan->count++;
+		cb(id, user_data);
 	}
 
 	fs_closedir(&dir);
@@ -218,9 +211,68 @@ int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
 	return ret;
 }
 
+static void scan_cb(hio_spool_id id, void *user_data)
+{
+	struct hio_spool_backend_scan *scan = user_data;
+
+	if (!scan->count || id < scan->oldest) {
+		scan->oldest = id;
+	}
+
+	if (!scan->count || id > scan->newest) {
+		scan->newest = id;
+	}
+
+	scan->count++;
+}
+
+int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
+{
+	memset(scan, 0, sizeof(*scan));
+
+	return walk(scan_cb, scan);
+}
+
+struct next_ctx {
+	hio_spool_id after;
+	hio_spool_id next;
+	bool found;
+};
+
+static void next_cb(hio_spool_id id, void *user_data)
+{
+	struct next_ctx *ctx = user_data;
+
+	/* Compare the identifiers, not the names: a bound need not name a
+	 * message */
+	if (id > ctx->after && (!ctx->found || id < ctx->next)) {
+		ctx->next = id;
+		ctx->found = true;
+	}
+}
+
+int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id)
+{
+	int ret;
+	struct next_ctx ctx = {.after = after};
+
+	ret = walk(next_cb, &ctx);
+	if (ret) {
+		return ret;
+	}
+
+	if (!ctx.found) {
+		return -ENOENT;
+	}
+
+	*id = ctx.next;
+
+	return 0;
+}
+
 /* Identifier and path of a new message */
-static __noinline int new_filepath(const hio_spool_id *newest, hio_spool_id *id, char *path,
-				   size_t path_size)
+static __noinline int new_filepath(int64_t ts, const hio_spool_id *newest, hio_spool_id *id,
+				   char *path, size_t path_size)
 {
 	int ret;
 	struct fs_dirent entry;
@@ -230,18 +282,11 @@ static __noinline int new_filepath(const hio_spool_id *newest, hio_spool_id *id,
 		return ret;
 	}
 
-	int64_t ts;
-	ret = hio_rtc_get_ts(&ts);
-	if (ret) {
-		LOG_ERR("Call `hio_rtc_get_ts` failed: %d", ret);
-		return ret;
-	}
+	hio_spool_id next = (hio_spool_id)ts * 1000;
 
-	hio_spool_id next = ts > 0 ? (hio_spool_id)ts * 1000 : 0;
-
-	/* The RTC has a 1 s resolution, steps back on a time sync and restarts
-	 * from 1970 after a reset without one - the new message must still sort
-	 * after every stored one (the oldest message stays the one to drop) */
+	/* The RTC has a 1 s resolution and steps back on a time sync - the new
+	 * message must still sort after every stored one (the oldest message
+	 * stays the one to drop) */
 	if (newest && *newest + 1 > next) {
 		next = *newest + 1;
 	}
@@ -267,7 +312,25 @@ static __noinline int new_filepath(const hio_spool_id *newest, hio_spool_id *id,
 	return 0;
 }
 
-int hio_spool_backend_save(const void *buf, size_t len, const hio_spool_id *newest,
+/* LittleFS fails a create with LFS_ERR_NAMETOOLONG (-EIO in Zephyr) when the
+ * directory cannot grow for the lack of free blocks - the storage is full */
+static __noinline int create_error(int err)
+{
+	struct fs_statvfs stat;
+
+	if (err != -EIO && err != -ENAMETOOLONG) {
+		return err;
+	}
+
+	/* A directory grows by a pair of blocks */
+	if (fs_statvfs(DIR_SPOOL, &stat) || stat.f_bfree >= 2) {
+		return err;
+	}
+
+	return -ENOSPC;
+}
+
+int hio_spool_backend_save(const void *buf, size_t len, int64_t ts, const hio_spool_id *newest,
 			   hio_spool_id *id)
 {
 	int ret;
@@ -275,7 +338,7 @@ int hio_spool_backend_save(const void *buf, size_t len, const hio_spool_id *newe
 
 	hio_spool_id next;
 	char filepath[FILEPATH_SIZE];
-	ret = new_filepath(newest, &next, filepath, sizeof(filepath));
+	ret = new_filepath(ts, newest, &next, filepath, sizeof(filepath));
 	if (ret) {
 		return ret;
 	}
@@ -285,7 +348,7 @@ int hio_spool_backend_save(const void *buf, size_t len, const hio_spool_id *newe
 	ret = fs_open(&file, filepath, FS_O_CREATE | FS_O_WRITE);
 	if (ret < 0) {
 		LOG_ERR("Call `fs_open` failed: %d", ret);
-		return ret;
+		return create_error(ret);
 	}
 
 	ssize_t written = fs_write(&file, buf, len);
@@ -313,7 +376,7 @@ int hio_spool_backend_save(const void *buf, size_t len, const hio_spool_id *newe
 		 * corrupted frame (or, when empty, dropped only on the next drain) */
 		res = fs_unlink(filepath);
 		if (res < 0) {
-			/* It stays - not a clean -ENOSPC */
+			/* It stays - not the clean -ENOSPC the front-end retries */
 			LOG_ERR("Call `fs_unlink` failed: %d", res);
 			return -EIO;
 		}
@@ -409,6 +472,93 @@ int hio_spool_backend_load(hio_spool_id id, struct hio_buf *buf)
 	return 0;
 }
 
+static __noinline int read_chunks(struct fs_file_t *file, hio_spool_chunk_cb cb, void *user_data)
+{
+	uint8_t chunk[LOAD_CB_CHUNK_SIZE];
+
+	for (;;) {
+		ssize_t len = fs_read(file, chunk, sizeof(chunk));
+		if (len < 0) {
+			LOG_ERR("Call `fs_read` failed: %d", (int)len);
+			return len;
+		}
+
+		if (!len) {
+			return 0;
+		}
+
+		int ret = cb(chunk, len, user_data);
+		if (ret < 0) {
+			return ret;
+		}
+	}
+}
+
+int hio_spool_backend_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
+{
+	int ret;
+	struct fs_file_t file;
+
+	char filepath[FILEPATH_SIZE];
+	ret = make_filepath(id, filepath, sizeof(filepath));
+	if (ret) {
+		return ret;
+	}
+
+	size_t size;
+	ret = get_file_size(filepath, &size);
+	if (ret) {
+		return ret;
+	}
+
+	if (!size) {
+		LOG_ERR("Empty file %s", filepath);
+		return -ENODATA;
+	}
+
+	fs_file_t_init(&file);
+
+	ret = fs_open(&file, filepath, FS_O_READ);
+	if (ret < 0) {
+		LOG_ERR("Call `fs_open` failed: %d", ret);
+		return ret;
+	}
+
+	ret = read_chunks(&file, cb, user_data);
+
+	fs_close(&file);
+
+	if (ret) {
+		return ret;
+	}
+
+	LOG_INF("Loaded %u bytes from %s in chunks", (unsigned int)size, filepath);
+
+	return 0;
+}
+
+int hio_spool_backend_stored_at(hio_spool_id id, int64_t *stored_at)
+{
+	int ret;
+
+	char filepath[FILEPATH_SIZE];
+	ret = make_filepath(id, filepath, sizeof(filepath));
+	if (ret) {
+		return ret;
+	}
+
+	size_t size;
+	ret = get_file_size(filepath, &size);
+	if (ret) {
+		return ret;
+	}
+
+	/* The identifier is the time of the save in ms */
+	*stored_at = id / 1000;
+
+	return 0;
+}
+
 int hio_spool_backend_delete(hio_spool_id id)
 {
 	int ret;
@@ -430,7 +580,7 @@ int hio_spool_backend_delete(hio_spool_id id)
 	return 0;
 }
 
-int hio_spool_backend_clear(void)
+int hio_spool_backend_clear(const hio_spool_id *keep)
 {
 	int ret;
 	struct fs_dir_t dir;
@@ -464,6 +614,11 @@ int hio_spool_backend_clear(void)
 			continue;
 		}
 
+		hio_spool_id id;
+		if (keep && !name_to_id(entry.name, &id) && id == *keep) {
+			continue;
+		}
+
 		snprintf(filepath, sizeof(filepath), DIR_SPOOL "/%s", entry.name);
 
 		ret = fs_unlink(filepath);
@@ -478,4 +633,20 @@ int hio_spool_backend_clear(void)
 	fs_closedir(&dir);
 
 	return ret;
+}
+
+int hio_spool_backend_get_free(uint64_t *free_units)
+{
+	int ret;
+	struct fs_statvfs stat;
+
+	ret = fs_statvfs(DIR_SPOOL, &stat);
+	if (ret) {
+		LOG_ERR("Call `fs_statvfs` failed: %d", ret);
+		return ret;
+	}
+
+	*free_units = stat.f_bfree;
+
+	return 0;
 }
