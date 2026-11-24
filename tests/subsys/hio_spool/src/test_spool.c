@@ -266,6 +266,17 @@ int test_backend_scan(struct hio_spool_backend_scan *scan)
 	return hio_spool_backend_scan(scan);
 }
 
+/* Directory entries read by the backend (CMakeLists.txt routes its calls of
+ * fs_readdir() here); the end of the directory counts as one */
+static int m_readdirs;
+
+int test_fs_readdir(struct fs_dir_t *dir, struct fs_dirent *entry)
+{
+	m_readdirs++;
+
+	return fs_readdir(dir, entry);
+}
+
 static uint32_t m_flash_read_calls;
 
 static int stats_cb(struct stats_hdr *hdr, void *arg, const char *name, uint16_t off)
@@ -1318,7 +1329,8 @@ ZTEST(hio_spool, test_peek_count_cached)
 	zassert_equal(count(), 2);
 	zassert_equal(flash_reads() - reads, 0);
 
-	/* The oldest deleted: the count stays, one scan finds the next oldest */
+	/* The oldest deleted: the count stays, the next oldest is found
+	 * without a scan (the first entry of the directory) */
 	zassert_ok(hio_spool_delete(ids[0]));
 	reads = flash_reads();
 	zassert_equal(count(), 1);
@@ -1326,7 +1338,7 @@ ZTEST(hio_spool, test_peek_count_cached)
 
 	scans = m_scans;
 	zassert_equal(peek(), ids[1]);
-	zassert_equal(m_scans - scans, 1);
+	zassert_equal(m_scans - scans, 0);
 
 	reads = flash_reads();
 	zassert_equal(peek(), ids[1]);
@@ -1357,14 +1369,14 @@ ZTEST(hio_spool, test_full_save_scans_once)
 	zassert_equal(m_scans - scans, 0, "a save that drops nothing scanned");
 	TC_PRINT("save, not full: %u flash reads\n", flash_reads() - reads);
 
-	/* Full: the first drop knows the oldest message, every next one scans
-	 * once to find it */
+	/* Full: the first drop knows the oldest message, every next one finds
+	 * it without a scan (the first entry of the directory) */
 	for (int i = 4; i < 8; i++) {
 		scans = m_scans;
 		reads = flash_reads();
 		g_stub_rtc_ts = TS_BASE_S + i;
 		save("E", NULL);
-		zassert_true(m_scans - scans <= 1, "save %d: %d scans", i, m_scans - scans);
+		zassert_equal(m_scans - scans, 0, "save %d: %d scans", i, m_scans - scans);
 		TC_PRINT("save %d, full: %d scans, %u flash reads\n", i, m_scans - scans,
 			 flash_reads() - reads);
 	}
@@ -1627,7 +1639,7 @@ ZTEST(hio_spool, test_cache_matches_storage)
 	zassert_equal(id, ids[2]);
 	assert_cache_matches_storage();
 
-	/* Two drops in a row: the second one finds the oldest by a scan */
+	/* Two drops in a row: the second one finds the oldest by a walk */
 	for (int i = 5; i < 8; i++) {
 		g_stub_rtc_ts = TS_BASE_S + i;
 		save("msg", &ids[i]);
@@ -1651,6 +1663,255 @@ ZTEST(hio_spool, test_cache_matches_storage)
 		assert_cache_matches_storage();
 	}
 	zassert_equal(count(), 0);
+}
+
+/* The sorted directory ---------------------------------------------------------*/
+
+#define SORTED_COUNT 100
+
+/* Name of the message file of ID_BASE + `i` seconds, i < 3600 */
+static void make_name(int i, char *name, size_t size)
+{
+	snprintf(name, size, "2026-01-01T00-%02d-%02d-000Z", i / 60, i % 60);
+}
+
+/* The spool directory continues in another metadata pair (LittleFS
+ * internals) */
+static bool spool_dir_split(void)
+{
+	lfs_dir_t dir;
+
+	zassert_ok(lfs_dir_open(&m_lfs_data.lfs, &dir, "/spool"));
+	bool split = dir.m.split;
+	zassert_ok(lfs_dir_close(&m_lfs_data.lfs, &dir));
+
+	return split;
+}
+
+/* The backend stops its walks early because LittleFS lists a directory sorted
+ * by name, also across its metadata pairs */
+ZTEST(hio_spool, test_readdir_sorted)
+{
+	int ret;
+	int n = 0;
+	struct fs_dir_t dir;
+	struct fs_dirent entry;
+	char name[32];
+	char prev[sizeof(entry.name)] = "";
+
+	/* Created out of order (37 and SORTED_COUNT are coprime) */
+	for (int i = 0; i < SORTED_COUNT; i++) {
+		make_name(i * 37 % SORTED_COUNT, name, sizeof(name));
+		create_raw_file(name, "0123456789abcdef", 16);
+	}
+
+	/* More than one metadata pair on 4 KiB blocks (one 64 KiB block holds
+	 * them all) */
+	bool split = spool_dir_split();
+	TC_PRINT("%d files, more than one metadata pair: %s\n", SORTED_COUNT, split ? "yes" : "no");
+	zassert_true(split || BLOCK64K, "one metadata pair holds the directory");
+
+	fs_dir_t_init(&dir);
+	zassert_ok(fs_opendir(&dir, DIR_SPOOL));
+
+	while (!(ret = fs_readdir(&dir, &entry)) && entry.name[0]) {
+		zassert_true(strcmp(prev, entry.name) < 0, "%s listed after %s", entry.name, prev);
+		strcpy(prev, entry.name);
+		n++;
+	}
+
+	zassert_ok(ret);
+	zassert_ok(fs_closedir(&dir));
+	zassert_equal(n, SORTED_COUNT);
+}
+
+/* Save SORTED_COUNT messages one second apart */
+static void save_sorted_count(hio_spool_id ids[SORTED_COUNT])
+{
+	char msg[16];
+
+	g_hio_spool_config.size = SORTED_COUNT;
+
+	for (int i = 0; i < SORTED_COUNT; i++) {
+		g_stub_rtc_ts = TS_BASE_S + i;
+		snprintf(msg, sizeof(msg), "message %d", i);
+		save(msg, &ids[i]);
+	}
+}
+
+ZTEST(hio_spool, test_peek_after_drop_reads_one_entry)
+{
+	static hio_spool_id ids[SORTED_COUNT];
+	HIO_BUF_DEFINE(buf, 64);
+	hio_spool_id id;
+	uint32_t reads, walk_reads, scan_reads;
+	int readdirs;
+
+	save_sorted_count(ids);
+
+	/* The oldest message deleted: the next oldest one is the first entry
+	 * of the directory, the walk reads that one entry */
+	zassert_ok(hio_spool_delete(ids[0]));
+	readdirs = m_readdirs;
+	reads = flash_reads();
+	zassert_equal(peek(), ids[1]);
+	walk_reads = flash_reads() - reads;
+	zassert_equal(m_readdirs - readdirs, 1, "%d entries read", m_readdirs - readdirs);
+
+	/* The same with no state in RAM: a scan of all entries and the end */
+	forget_cache();
+	readdirs = m_readdirs;
+	reads = flash_reads();
+	zassert_equal(peek(), ids[1]);
+	scan_reads = flash_reads() - reads;
+	zassert_equal(m_readdirs - readdirs, SORTED_COUNT - 1 + 1);
+
+	TC_PRINT("next oldest of %d messages: %u flash reads, full scan %u flash reads\n",
+		 SORTED_COUNT - 1, walk_reads, scan_reads);
+
+	/* A drain: every pop reads at most the first entry */
+	for (int i = 1; i < 4; i++) {
+		hio_buf_reset(&buf);
+		readdirs = m_readdirs;
+		zassert_ok(hio_spool_pop(&buf, &id));
+		zassert_equal(id, ids[i]);
+		zassert_true(m_readdirs - readdirs <= 1, "pop %d: %d entries read", i,
+			     m_readdirs - readdirs);
+	}
+
+	zassert_equal(count(), SORTED_COUNT - 4);
+	assert_cache_matches_storage();
+}
+
+ZTEST(hio_spool, test_read_after_early_stop)
+{
+	static hio_spool_id ids[SORTED_COUNT];
+	hio_spool_id id;
+	uint32_t reads;
+	int readdirs;
+
+	save_sorted_count(ids);
+
+	/* The walk stops at the first entry above the bound: the second one */
+	readdirs = m_readdirs;
+	reads = flash_reads();
+	zassert_equal(read_after(ids[0]), ids[1]);
+	zassert_equal(m_readdirs - readdirs, 2, "%d entries read", m_readdirs - readdirs);
+	TC_PRINT("read_after of the 1st of %d messages: %u flash reads\n", SORTED_COUNT,
+		 flash_reads() - reads);
+
+	/* A bound between two messages */
+	readdirs = m_readdirs;
+	zassert_equal(read_after(ids[49] + 1), ids[50]);
+	zassert_equal(m_readdirs - readdirs, 51);
+
+	/* Past the newest one: all entries and the end */
+	readdirs = m_readdirs;
+	zassert_equal(hio_spool_read_after(ids[SORTED_COUNT - 1], &id), -ENOENT);
+	zassert_equal(m_readdirs - readdirs, SORTED_COUNT + 1);
+}
+
+ZTEST(hio_spool, test_foreign_names_do_not_stop_walk)
+{
+	hio_spool_id ids[3], id;
+
+	/* Listed before and after every message */
+	create_raw_file("0000.txt", "first", 5);
+	create_raw_file("1969-12-31T23-59-59-999Z", "past", 4);
+	create_raw_file("readme.txt", "last", 4);
+
+	save_abc(ids);
+
+	/* The walk for the next oldest one skips the foreign files */
+	zassert_ok(hio_spool_delete(ids[0]));
+	zassert_equal(peek(), ids[1]);
+
+	/* So does the scan */
+	forget_cache();
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(count(), 2);
+
+	zassert_equal(read_after(0), ids[1]);
+	zassert_equal(read_after(ids[1]), ids[2]);
+	zassert_equal(hio_spool_read_after(ids[2], &id), -ENOENT);
+	zassert_equal(count_files(), 5);
+}
+
+ZTEST(hio_spool, test_oldest_walk_outside_range_scans)
+{
+	hio_spool_id ids[3], id;
+
+	save_abc(ids);
+
+	/* Older than the deleted oldest message, added behind the spool: the
+	 * walk finds it, a scan counts it */
+	zassert_ok(hio_spool_delete(ids[0]));
+	create_raw_file("2025-12-31T23-59-59-000Z", "early", 5);
+	zassert_equal(peek(), ID_BASE - 1000);
+	zassert_equal(count(), 3);
+
+	/* The other messages deleted behind the spool: the walk finds none */
+	zassert_ok(hio_spool_delete(ID_BASE - 1000));
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-01-000Z"));
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-02-000Z"));
+	zassert_equal(hio_spool_peek(&id), -ENOENT);
+	zassert_equal(count(), 0);
+
+	/* Only a message above the newest one, added behind the spool */
+	g_stub_rtc_ts = TS_BASE_S + 3;
+	save("D", &ids[0]);
+	save("E", &ids[1]);
+	zassert_ok(hio_spool_delete(ids[0]));
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-03-001Z"));
+	create_raw_file("2026-01-01T00-00-09-000Z", "late", 4);
+	zassert_equal(peek(), ID_BASE + 9000);
+	zassert_equal(count(), 1);
+	assert_cache_matches_storage();
+}
+
+ZTEST(hio_spool, test_preload_fills_cache)
+{
+	hio_spool_id ids[3], id;
+	uint32_t reads;
+	int scans;
+
+	save_abc(ids);
+
+	/* No state in RAM: one scan, then peek and count read nothing */
+	forget_cache();
+	scans = m_scans;
+	zassert_ok(hio_spool_preload());
+	zassert_equal(m_scans - scans, 1);
+
+	reads = flash_reads();
+	zassert_equal(peek(), ids[0]);
+	zassert_equal(count(), 3);
+	zassert_equal(flash_reads() - reads, 0, "peek and count read the flash");
+
+	/* The state in RAM: nothing to do */
+	reads = flash_reads();
+	zassert_ok(hio_spool_preload());
+	zassert_equal(flash_reads() - reads, 0, "a second preload read the flash");
+
+	/* The oldest message unknown after its delete: found by the preload */
+	zassert_ok(hio_spool_delete(ids[0]));
+	scans = m_scans;
+	zassert_ok(hio_spool_preload());
+	zassert_equal(m_scans - scans, 0);
+
+	reads = flash_reads();
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(flash_reads() - reads, 0);
+
+	/* No spool directory */
+	remove_spool_dir();
+	forget_cache();
+	zassert_ok(hio_spool_preload());
+
+	reads = flash_reads();
+	zassert_equal(hio_spool_peek(&id), -ENOENT);
+	zassert_equal(count(), 0);
+	zassert_equal(flash_reads() - reads, 0);
 }
 
 /* Write-ahead churn: COST_KEPT messages wait while every new one is saved and

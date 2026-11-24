@@ -41,7 +41,8 @@ extern "C" {
  * nRF9151 build with LittleFS on SPI NOR flash, LittleFS compaction and the
  * driver paths included, logging on): about 3.6 KiB for hio_spool_save(),
  * 3.3 KiB for hio_spool_clear(), 3.1 KiB for hio_spool_load(), 2.7 KiB for
- * hio_spool_delete() and 2.1 KiB for hio_spool_peek() / hio_spool_count().
+ * hio_spool_delete() and 2.1 KiB for hio_spool_peek() / hio_spool_count() /
+ * hio_spool_preload().
  */
 
 /**
@@ -110,7 +111,9 @@ int hio_spool_peek(hio_spool_id *id);
  * @brief Get the identifier of the oldest message newer than @p after.
  *
  * @p after is only a bound: it does not need to name a stored message (0
- * gives the oldest one).
+ * gives the oldest one). Reads the storage from the oldest message up to the
+ * result (LittleFS: the directory entries up to it), so the call costs more
+ * the newer @p after is.
  *
  * @retval 0 on success.
  * @retval -ENOENT no message newer than @p after.
@@ -206,6 +209,22 @@ int hio_spool_clear_keep(const hio_spool_id *keep);
  * @retval <0 other error.
  */
 int hio_spool_get_stored_at(hio_spool_id id, int64_t *stored_at);
+
+/**
+ * @brief Read the state of the spool into RAM ahead of its first use.
+ *
+ * The first call that needs the number of messages, the oldest or the newest
+ * one reads the whole spool directory (LittleFS on SPI NOR flash: about 20 ms
+ * per message with 4 KiB blocks). Call this once at startup from a thread that
+ * has the stack of the spool calls (see the stack note above), e.g. at the
+ * start of the cloud thread, so that the first save does not pay it; not from
+ * the system workqueue, which it would block. Does nothing when the state is
+ * in RAM already.
+ *
+ * @retval 0 on success.
+ * @retval <0 storage error.
+ */
+int hio_spool_preload(void);
 
 /**
  * @brief Get the configured maximum number of stored messages.

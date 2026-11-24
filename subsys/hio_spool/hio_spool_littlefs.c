@@ -164,8 +164,25 @@ static int ensure_dir(struct fs_dirent *entry)
 	return 0;
 }
 
-/* Call `cb` for every message in the directory (in no particular order) */
-static int walk(void (*cb)(hio_spool_id id, void *user_data), void *user_data)
+/*
+ * LittleFS keeps the entries of a directory sorted by name, within a metadata
+ * pair and across the pairs of the directory (littlefs SPEC.md: the entries
+ * of a pair are "ordered alphabetically by filename", line ~305, and "the
+ * next metadata pair should only contain filenames greater than any filename
+ * in the current pair", line ~697; lfs_dir_fetchmatch() in lfs.c, ~1315,
+ * keeps a new name at its sorted place), and fs_readdir() lists them in that
+ * order. A message name has fixed-width fields (make_filename(), checked by
+ * name_to_id()), so the messages come in the order of their identifiers: the
+ * oldest one is the first message in the directory and the walk can stop
+ * there - it reads the entries before it, not the whole directory (about
+ * 20 ms per entry on SPI NOR flash). Foreign names sort anywhere (e.g.
+ * "1969-..." before the messages, "readme.txt" after them); they are skipped
+ * and do not stop the walk. test_readdir_sorted pins the order.
+ */
+
+/* Call `cb` for the messages in the directory in the order of their
+ * identifiers until it returns true */
+static int walk(bool (*cb)(hio_spool_id id, void *user_data), void *user_data)
 {
 	int ret;
 	struct fs_dir_t dir;
@@ -203,7 +220,9 @@ static int walk(void (*cb)(hio_spool_id id, void *user_data), void *user_data)
 			continue;
 		}
 
-		cb(id, user_data);
+		if (cb(id, user_data)) {
+			break;
+		}
 	}
 
 	fs_closedir(&dir);
@@ -211,7 +230,7 @@ static int walk(void (*cb)(hio_spool_id id, void *user_data), void *user_data)
 	return ret;
 }
 
-static void scan_cb(hio_spool_id id, void *user_data)
+static bool scan_cb(hio_spool_id id, void *user_data)
 {
 	struct hio_spool_backend_scan *scan = user_data;
 
@@ -224,6 +243,8 @@ static void scan_cb(hio_spool_id id, void *user_data)
 	}
 
 	scan->count++;
+
+	return false;
 }
 
 int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
@@ -233,30 +254,37 @@ int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
 	return walk(scan_cb, scan);
 }
 
-struct next_ctx {
-	hio_spool_id after;
-	hio_spool_id next;
+struct first_ctx {
+	/* NULL: any message */
+	const hio_spool_id *after;
+	hio_spool_id id;
 	bool found;
 };
 
-static void next_cb(hio_spool_id id, void *user_data)
+static bool first_cb(hio_spool_id id, void *user_data)
 {
-	struct next_ctx *ctx = user_data;
+	struct first_ctx *ctx = user_data;
 
 	/* Compare the identifiers, not the names: a bound need not name a
 	 * message */
-	if (id > ctx->after && (!ctx->found || id < ctx->next)) {
-		ctx->next = id;
-		ctx->found = true;
+	if (ctx->after && id <= *ctx->after) {
+		return false;
 	}
+
+	ctx->id = id;
+	ctx->found = true;
+
+	return true;
 }
 
-int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id)
+/* Oldest message newer than `after` (NULL: the oldest one); the walk stops at
+ * it */
+static int first(const hio_spool_id *after, hio_spool_id *id)
 {
 	int ret;
-	struct next_ctx ctx = {.after = after};
+	struct first_ctx ctx = {.after = after};
 
-	ret = walk(next_cb, &ctx);
+	ret = walk(first_cb, &ctx);
 	if (ret) {
 		return ret;
 	}
@@ -265,9 +293,19 @@ int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id)
 		return -ENOENT;
 	}
 
-	*id = ctx.next;
+	*id = ctx.id;
 
 	return 0;
+}
+
+int hio_spool_backend_oldest(hio_spool_id *id)
+{
+	return first(NULL, id);
+}
+
+int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id)
+{
+	return first(&after, id);
 }
 
 /* Identifier and path of a new message */

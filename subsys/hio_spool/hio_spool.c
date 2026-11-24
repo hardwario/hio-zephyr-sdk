@@ -47,8 +47,9 @@ static K_MUTEX_DEFINE(m_lock);
 static struct {
 	/* `count` and `newest` are valid */
 	bool valid;
-	/* `oldest` is valid; unknown after a delete of the oldest message until
-	 * the next scan */
+	/* `oldest` is valid; after a delete of the oldest message `oldest` is
+	 * the deleted one (below every stored identifier) until a walk to the
+	 * first message finds the next one (no scan) */
 	bool oldest_known;
 	int count;
 	hio_spool_id oldest;
@@ -80,13 +81,34 @@ static void cache_set(int count, hio_spool_id oldest, hio_spool_id newest)
 }
 
 /* Make the cache valid, with the oldest message known when `need_oldest`;
- * scan the storage only when it is not */
+ * scan the storage only when it is not valid */
 static int cache_fill(bool need_oldest)
 {
 	int ret;
 
-	if (m_cache.valid && (m_cache.oldest_known || !need_oldest)) {
-		return 0;
+	if (m_cache.valid) {
+		if (m_cache.oldest_known || !need_oldest) {
+			return 0;
+		}
+
+		/* The count is known (not 0): the oldest message is the first
+		 * one in the storage, no scan */
+		hio_spool_id oldest;
+		ret = hio_spool_backend_oldest(&oldest);
+		if (!ret && oldest > m_cache.oldest && oldest <= m_cache.newest) {
+			m_cache.oldest = oldest;
+			m_cache.oldest_known = true;
+			return 0;
+		}
+
+		if (ret && ret != -ENOENT) {
+			LOG_ERR("Call `hio_spool_backend_oldest` failed: %d", ret);
+			cache_invalidate();
+			return ret;
+		}
+
+		/* No message, or one outside the known range: the storage
+		 * changed behind the spool - scan it */
 	}
 
 	struct hio_spool_backend_scan scan;
@@ -593,6 +615,17 @@ int hio_spool_get_stored_at(hio_spool_id id, int64_t *stored_at)
 		cache_error(id, ret);
 	}
 
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_preload(void)
+{
+	int ret;
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+	ret = cache_fill(true);
 	k_mutex_unlock(&m_lock);
 
 	return ret;

@@ -50,14 +50,15 @@ target_sources(app PRIVATE
 	src/test_spool.c
 )
 
-# The backend deletes through test_fs_unlink() in src/test_spool.c, which can
-# fail a delete
-set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool_littlefs.c PROPERTIES
-	COMPILE_OPTIONS "-Dfs_unlink(path)=test_fs_unlink(path)"
-)
-
 # The front-end calls the directory scan through test_backend_scan() in
 # src/test_spool.c, which counts the scans
 set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool.c PROPERTIES
 	COMPILE_OPTIONS "-Dhio_spool_backend_scan(scan)=test_backend_scan(scan)"
+)
+
+# The backend reads the directory through test_fs_readdir() in
+# src/test_spool.c, which counts the entries read, and deletes through
+# test_fs_unlink(), which can fail a delete
+set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool_littlefs.c PROPERTIES
+	COMPILE_OPTIONS "-Dfs_readdir(dir,entry)=test_fs_readdir(dir,entry);-Dfs_unlink(path)=test_fs_unlink(path)"
 )

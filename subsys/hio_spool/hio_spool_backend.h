@@ -27,7 +27,7 @@ extern "C" {
  * Return values as the public API.
  */
 
-/* Stored messages, found by one pass over the storage */
+/* Stored messages, found by one pass over the whole storage */
 struct hio_spool_backend_scan {
 	int count;
 	/* Valid when count > 0 */
@@ -37,7 +37,12 @@ struct hio_spool_backend_scan {
 
 int hio_spool_backend_scan(struct hio_spool_backend_scan *scan);
 
-/* Oldest message newer than `after` (any value) */
+/* Oldest message; -ENOENT when there is none. Reads the storage only up to
+ * the message, not past it. */
+int hio_spool_backend_oldest(hio_spool_id *id);
+
+/* Oldest message newer than `after` (any value); -ENOENT when there is none.
+ * Reads the storage only up to the message, not past it. */
 int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id);
 
 /* Store a message under a new identifier chosen by the backend from the UTC
