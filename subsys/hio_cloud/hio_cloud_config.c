@@ -74,8 +74,8 @@ static struct hio_config_item m_config_items[] = {
 			    CONFIG_HIO_CLOUD_DEFAULT_FAILOVER),
 #if defined(CONFIG_HIO_CLOUD_SPOOL)
 	HIO_CONFIG_ITEM_ENUM("spool-mode", m_config_interim.spool_mode, m_enum_spool_mode_items,
-			     "when to store a data message: write-ahead (before each send) or "
-			     "on-failure (after a failed send)",
+			     "store data messages: write-ahead (before each send, a full spool may "
+			     "drop the oldest) or on-failure (after a failed send)",
 			     DEFAULT_SPOOL_MODE),
 	HIO_CONFIG_ITEM_INT("spool-send-timeout", m_config_interim.spool_send_timeout, 10, 86400,
 			    "timeout of hio_cloud_send() with the spool active [s]",

@@ -56,6 +56,9 @@ struct fake_spool {
 	bool drop_new;   /* `on-full` drop-new instead of drop-oldest */
 	bool rtc_unset;  /* Every save fails with -EAGAIN, as before 2020-01-01 */
 	int64_t save_ts; /* stored_at of the next saves [s] */
+	/* Called at the end of each save, in the saving thread and outside the
+	 * mutex of the fake (e.g. to sleep while the caller holds its locks) */
+	void (*save_hook)(void);
 
 	/* Recorded: calls of each function, also the failed ones */
 	int calls[FAKE_SPOOL_FN_COUNT];

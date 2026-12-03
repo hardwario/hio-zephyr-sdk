@@ -28,6 +28,51 @@ extern "C" {
  */
 #define HIO_CLOUD_SEND_SPOOLED 1
 
+/*
+ * Spool (CONFIG_HIO_CLOUD_SPOOL)
+ *
+ * While the `size` item of the `spool` config module is above 0, the data
+ * messages of hio_cloud_send_data(), hio_cloud_send() and
+ * hio_cloud_send_data_cb() go through the spool (hio_spool), as the
+ * `spool-mode` item of the `cloud` config module says:
+ *
+ * - write-ahead: a message is stored before its transfer and deleted once
+ *   sent. A message that cannot be stored (also when the RTC is not set) is
+ *   sent without the spool. The wait for the spool lock before the store
+ *   counts against the timeout of the send and lasts at most 30 s; when it
+ *   gives up, the message is sent without the spool in the time left, or,
+ *   with no time left, stored as below. With the spool full and `on-full`
+ *   drop-oldest, the store drops the oldest stored message also when the send
+ *   then succeeds.
+ * - on-failure: a message is stored only after its transfer failed.
+ *
+ * In both modes, a message with no time left for its transfer (K_NO_WAIT, or
+ * the deadline expired while encoding or storing) is stored without a
+ * transfer; the wait for the spool lock then lasts at most 30 s. A send
+ * returns HIO_CLOUD_SEND_SPOOLED when its message is not sent but stored, a
+ * negative error when it is neither.
+ *
+ * The spool refuses messages while the RTC is not set (before 2020-01-01), so
+ * the RTC must be set for anything to be stored.
+ *
+ * A message can reach the cloud twice (accepted):
+ * - write-ahead: a reset or power loss between the transfer of a message and
+ *   its delete leaves it stored; it goes out again later or with an export.
+ * - A reset between the transfer of a stored message sent by a later send
+ *   and its delete, the same.
+ * - A lost response: the cloud takes a message when its last fragment
+ *   arrives, before it answers. A send without the answer in time fails:
+ *   write-ahead keeps the message stored, on-failure stores it, and it goes
+ *   out again.
+ * - The delete after a transfer waits at most 30 s for the spool lock (held,
+ *   e.g., by an export writing a line out); a sent message it could not
+ *   delete stays stored.
+ *
+ * An export of the spool reads a message, deletes it and uploads it only
+ * when the delete succeeded: a message being sent at that moment cannot be
+ * deleted, and so it is not uploaded twice.
+ */
+
 struct hio_cloud_options {
 	uint64_t decoder_hash;
 	uint64_t encoder_hash;
@@ -155,7 +200,10 @@ int hio_cloud_poll_immediately(void);
  * `spool` config module above 0), the send makes the spool calls in the
  * calling thread: its stack must hold hio_spool_save() (about 3.6 KiB on an
  * nRF9151 build, see hio_spool.h) on top of the frames of the caller and of
- * this function.
+ * this function. A send from the callback of hio_cloud_set_callback() runs on
+ * the cloud work queue, whose 4 KiB stack would then have to hold it as well.
+ * The message is stored as described in the Spool section above; K_NO_WAIT
+ * stores it without a transfer.
  *
  * @param buf     Payload of the data message.
  * @param len     Length of the payload, at most HIO_CLOUD_TRANSFER_BUF_SIZE
@@ -164,13 +212,16 @@ int hio_cloud_poll_immediately(void);
  *                refused while the spool is active.
  *
  * @retval 0        Sent.
+ * @retval HIO_CLOUD_SEND_SPOOLED Not sent, stored in the spool.
  * @retval -EINVAL  @p buf is NULL or @p len is zero, or @p timeout is
  *                  K_FOREVER while the spool is active (nothing is done, the
  *                  cloud lock is not taken).
  * @retval -EPERM   hio_cloud_init() has not completed.
  * @retval -EDEADLK Called from inside an encoder callback.
  * @retval -ENOSPC  The payload does not fit the transfer buffer.
- * @retval <0       Transfer error.
+ * @retval <0       Transfer error; with the spool active, the message is not
+ *                  stored either (-ETIMEDOUT: no time was left for the
+ *                  transfer).
  */
 int hio_cloud_send_data(const void *buf, size_t len, k_timeout_t timeout);
 
@@ -381,22 +432,29 @@ typedef int (*hio_cloud_data_encode_cb)(zcbor_state_t *zs, void *user_data);
  * spool calls in the calling thread after @p cb returned: on top of the frames
  * of the caller and of this function, its stack must hold hio_spool_save()
  * (about 3.6 KiB on an nRF9151 build, see hio_spool.h) as well as the
- * encoding done by @p cb.
+ * encoding done by @p cb. A send from the callback of hio_cloud_set_callback()
+ * runs on the cloud work queue, whose 4 KiB stack would then have to hold it
+ * as well. The message is stored as described in the Spool
+ * section above: once the cloud lock is acquired, the callback is called also
+ * with no time left for the transfer (K_NO_WAIT), and the message is stored
+ * instead of -ETIMEDOUT.
  *
  * @param cb        Encoder callback, see hio_cloud_data_encode_cb.
  * @param user_data Passed to @p cb.
  * @param timeout   Deadline for the lock wait; the rest is the transfer timeout.
  *
  * @retval 0          Sent.
+ * @retval HIO_CLOUD_SEND_SPOOLED Not sent, stored in the spool.
  * @retval -EINVAL    @p cb is NULL, the callback returned a positive value or
  *                    encoded an empty payload, or @p timeout is K_FOREVER
  *                    while the spool is active (the callback is not called,
  *                    the cloud lock is not taken).
  * @retval -EPERM     hio_cloud_init() has not completed.
  * @retval -EAGAIN    The deadline expired while waiting for the cloud lock;
- *                    the callback was not called.
+ *                    the callback was not called, nothing is stored.
  * @retval -ETIMEDOUT The deadline expired before the transfer could start, or
- *                    the transfer timed out.
+ *                    the transfer timed out; with the spool active, the
+ *                    message could not be stored either.
  * @retval -EDEADLK   Called from inside an encoder callback.
  * @retval -ENOSPC    The payload does not fit the transfer buffer.
  * @retval -ENOMEM    Not enough zcbor backup states (raise

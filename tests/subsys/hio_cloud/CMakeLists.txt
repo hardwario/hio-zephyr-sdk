@@ -94,5 +94,6 @@ if(TEST_SPOOL)
 	src/fake_spool.c
 	src/test_spool_send.c
 	src/test_spool_state.c
+	src/test_spool_store.c
   )
 endif()

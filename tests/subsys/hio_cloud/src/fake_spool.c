@@ -290,7 +290,13 @@ int hio_spool_save(const void *buf, size_t len, hio_spool_id *id)
 		ret = save_locked(buf, len, id);
 	}
 
+	void (*hook)(void) = g_fake_spool.save_hook;
+
 	k_mutex_unlock(&m_lock);
+
+	if (hook) {
+		hook();
+	}
 
 	return ret;
 }
