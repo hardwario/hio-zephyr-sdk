@@ -49,6 +49,7 @@ target_sources(app PRIVATE
 	src/stubs.c
 	src/mock_fw.c
 	src/test_firmware.c
+	src/test_poll.c
 	src/test_send_data.c
 	src/test_send_data_cb.c
 )

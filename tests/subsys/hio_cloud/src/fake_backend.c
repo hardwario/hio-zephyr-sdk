@@ -176,8 +176,9 @@ static int fake_uplink(struct hio_buf *buf, bool *has_downlink, k_timeout_t time
 	if (g_fake.uplink_block > 0) {
 		g_fake.uplink_block--;
 		k_sem_give(&m_uplink_blocked);
-		/* Bounded, so that a broken test cannot hang the run */
-		k_sem_take(&m_gate, K_SECONDS(2));
+		/* Bounded, so that a broken test cannot hang the run; longer than
+		 * the lock wait of a poll (test_poll_lock_bounded) */
+		k_sem_take(&m_gate, K_MINUTES(2));
 	}
 
 	*has_downlink = g_fake.uplink_has_downlink;
@@ -196,14 +197,34 @@ static int fake_downlink(struct hio_buf *buf, bool *has_downlink, k_timeout_t ti
 
 	/* Distinct bytes, so that a downlink overwriting a message is noticed */
 	static const uint8_t dl_bytes[] = {0xde, 0xad, 0xbe, 0xef};
+	int ret = 0;
 
-	hio_buf_append_mem(buf, dl_bytes, sizeof(dl_bytes));
+	if (g_fake.downlink_count < FAKE_MAX_DOWNLINKS) {
+		g_fake.downlink_timeouts[g_fake.downlink_count] = timeout;
+	}
+
+	if (g_fake.downlink_hang) {
+		/* Bounded also for K_FOREVER, so that an unbounded poll cannot hang the run */
+		k_sleep(K_TIMEOUT_EQ(timeout, K_FOREVER) ? K_MINUTES(2) : timeout);
+		ret = -ETIMEDOUT;
+	} else {
+		if (!K_TIMEOUT_EQ(g_fake.downlink_delay, K_NO_WAIT)) {
+			k_sleep(g_fake.downlink_delay);
+		}
+
+		if (g_fake.downlink_shell) {
+			/* Answered by a shell uplink, see src/stubs.c */
+			ret = hio_buf_append_u8(buf, DL_DOWNLOAD_SHELL);
+		} else {
+			hio_buf_append_mem(buf, dl_bytes, sizeof(dl_bytes));
+		}
+	}
 
 	g_fake.downlink_count++;
 	g_fake.downlink_thread = k_current_get();
 	k_sem_give(&m_downlink_sem);
 
-	return 0;
+	return ret;
 }
 
 const struct hio_cloud_backend hio_cloud_backend_udp_lte = {
@@ -254,6 +275,16 @@ void assert_timeout_in_ms(int idx, int lo_ms, int hi_ms)
 
 	zassert_true(ticks >= K_MSEC(lo_ms).ticks && ticks <= K_MSEC(hi_ms).ticks,
 		     "transfer timeout %lld ticks", (long long)ticks);
+}
+
+void assert_downlink_timeout_in_ms(int idx, int lo_ms, int hi_ms)
+{
+	zassert_true(idx < g_fake.downlink_count, "downlink %d missing", idx);
+
+	k_ticks_t ticks = g_fake.downlink_timeouts[idx].ticks;
+
+	zassert_true(ticks >= K_MSEC(lo_ms).ticks && ticks <= K_MSEC(hi_ms).ticks,
+		     "downlink timeout %lld ticks", (long long)ticks);
 }
 
 int send_payload2(void *arg)

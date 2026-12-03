@@ -37,6 +37,8 @@
 #define WORK_Q_PRIORITY       K_LOWEST_APPLICATION_THREAD_PRIO
 /* Between the failed attempts of an init step, so a lasting error does not spin. */
 #define INIT_STEP_RETRY_DELAY K_SECONDS(10)
+/* One deadline of a poll for the lock wait and the whole transfer. */
+#define POLL_TIMEOUT          K_MINUTES(1)
 
 LOG_MODULE_REGISTER(hio_cloud, CONFIG_HIO_CLOUD_LOG_LEVEL);
 
@@ -252,6 +254,9 @@ static void poll_timer_handler(struct k_timer *timer)
 static K_TIMER_DEFINE(m_poll_timer, poll_timer_handler, NULL);
 
 /*
+ * @param end             Deadline of the whole transfer: the uplink, the
+ *                        downlink and the uplink of its response all get the
+ *                        time left until it.
  * @param defer_downlink  When true, an appended downlink is NOT fetched or
  *                        processed here; instead the poll worker is scheduled to
  *                        pull and process it on the work queue. Used by callers
@@ -261,7 +266,7 @@ static K_TIMER_DEFINE(m_poll_timer, poll_timer_handler, NULL);
  *                        holds an unprocessed downlink for the next poll, so the
  *                        re-fetch on the worker is safe.
  */
-static int transfer(struct hio_buf *buf, k_timeout_t timeout, bool defer_downlink)
+static int transfer(struct hio_buf *buf, k_timepoint_t end, bool defer_downlink)
 {
 	int ret;
 
@@ -269,7 +274,7 @@ static int transfer(struct hio_buf *buf, k_timeout_t timeout, bool defer_downlin
 	LOG_INF("HAS_DOWNLINK: %d", has_downlink);
 
 	if (hio_buf_get_used(buf) > 0) {
-		ret = m_backend->uplink(buf, &has_downlink, timeout);
+		ret = m_backend->uplink(buf, &has_downlink, sys_timepoint_timeout(end));
 		if (ret) {
 			LOG_ERR("Call `transfer_uplink` for buf failed: %d", ret);
 			return ret;
@@ -299,7 +304,7 @@ static int transfer(struct hio_buf *buf, k_timeout_t timeout, bool defer_downlin
 
 		has_downlink = false;
 
-		ret = m_backend->downlink(buf, &has_downlink, timeout);
+		ret = m_backend->downlink(buf, &has_downlink, sys_timepoint_timeout(end));
 		if (ret) {
 			LOG_ERR("Call `hio_cloud_transfer_downlink` failed: %d", ret);
 			return ret;
@@ -328,7 +333,7 @@ static int transfer(struct hio_buf *buf, k_timeout_t timeout, bool defer_downlin
 		}
 
 		if (hio_buf_get_used(&upbuf) > 0) {
-			ret = m_backend->uplink(&upbuf, &has_downlink, timeout);
+			ret = m_backend->uplink(&upbuf, &has_downlink, sys_timepoint_timeout(end));
 			if (ret) {
 				LOG_ERR("Call `hio_cloud_transfer_uplink` for upbuf failed: %d",
 					ret);
@@ -374,7 +379,7 @@ static int create_session(void)
 	LOG_INF("m_transfer_buf.used: %d", hio_buf_get_used(&m_transfer_buf));
 	LOG_INF("m_transfer_buf.free: %d", hio_buf_get_free(&m_transfer_buf));
 
-	ret = transfer(&m_transfer_buf, K_FOREVER, false);
+	ret = transfer(&m_transfer_buf, sys_timepoint_calc(K_FOREVER), false);
 	if (ret) {
 		LOG_ERR("Call `transfer` failed: %d", ret);
 		k_mutex_unlock(&m_lock);
@@ -421,7 +426,7 @@ static int upload_decoder(void)
 			return ret;
 		}
 
-		ret = transfer(&m_transfer_buf, K_FOREVER, false);
+		ret = transfer(&m_transfer_buf, sys_timepoint_calc(K_FOREVER), false);
 		if (ret) {
 			LOG_ERR("Call `transfer` failed: %d", ret);
 			k_mutex_unlock(&m_lock);
@@ -471,7 +476,7 @@ static int upload_encoder(void)
 			return ret;
 		}
 
-		ret = transfer(&m_transfer_buf, K_FOREVER, false);
+		ret = transfer(&m_transfer_buf, sys_timepoint_calc(K_FOREVER), false);
 		if (ret) {
 			LOG_ERR("Call `transfer` failed: %d", ret);
 			k_mutex_unlock(&m_lock);
@@ -544,7 +549,7 @@ static int upload_config(void)
 	if (m_session.config_hash != hash) {
 		LOG_INF("Uploading config hash: %08llx", hash);
 
-		ret = transfer(&m_transfer_buf, K_FOREVER, false);
+		ret = transfer(&m_transfer_buf, sys_timepoint_calc(K_FOREVER), false);
 		if (ret) {
 			LOG_ERR("Call `transfer` failed: %d", ret);
 			k_mutex_unlock(&m_lock);
@@ -625,7 +630,7 @@ static int firmware_confirmed(void)
 		return ret;
 	}
 
-	ret = transfer(&m_transfer_buf, K_FOREVER, false);
+	ret = transfer(&m_transfer_buf, sys_timepoint_calc(K_FOREVER), false);
 	if (ret) {
 		LOG_ERR("Call `transfer` failed: %d", ret);
 		k_mutex_unlock(&m_lock);
@@ -873,9 +878,9 @@ static int send_finish(int ret)
 }
 
 /* Transfers m_transfer_buf; m_lock must be held */
-static int send_transfer(k_timeout_t timeout)
+static int send_transfer(k_timepoint_t end)
 {
-	int ret = transfer(&m_transfer_buf, timeout, true);
+	int ret = transfer(&m_transfer_buf, end, true);
 
 	if (ret) {
 		LOG_ERR("Call `transfer` failed: %d", ret);
@@ -885,7 +890,7 @@ static int send_transfer(k_timeout_t timeout)
 }
 
 /* Body of hio_cloud_send_data(); m_lock must be held */
-static int send_data_locked(const void *buf, size_t len, k_timeout_t timeout)
+static int send_data_locked(const void *buf, size_t len, k_timepoint_t end)
 {
 	int ret;
 
@@ -899,7 +904,7 @@ static int send_data_locked(const void *buf, size_t len, k_timeout_t timeout)
 		return ret;
 	}
 
-	return send_transfer(timeout);
+	return send_transfer(end);
 }
 
 int hio_cloud_send_data(const void *buf, size_t len, k_timeout_t timeout)
@@ -915,13 +920,13 @@ int hio_cloud_send_data(const void *buf, size_t len, k_timeout_t timeout)
 		return -EPERM;
 	}
 
-	/* The timeout applies to the transfer only */
 	ret = lock_transfer_buf(K_FOREVER);
 	if (ret) {
 		return ret;
 	}
 
-	ret = send_data_locked(buf, len, timeout);
+	/* The timeout applies to the transfer only: the deadline counts from the lock */
+	ret = send_data_locked(buf, len, sys_timepoint_calc(timeout));
 
 	return send_finish(ret);
 }
@@ -951,15 +956,13 @@ static int send_cb_locked(hio_cloud_data_encode_cb cb, void *user_data, k_timepo
 
 	/* A transfer with no time left would fail and count against the server
 	 * address in the transport failover */
-	k_timeout_t left = sys_timepoint_timeout(end);
-
-	if (K_TIMEOUT_EQ(left, K_NO_WAIT)) {
+	if (sys_timepoint_expired(end)) {
 		LOG_WRN("Deadline expired while encoding");
 		hio_buf_reset(&m_transfer_buf);
 		return -ETIMEDOUT;
 	}
 
-	return send_transfer(left);
+	return send_transfer(end);
 }
 
 int hio_cloud_send_data_cb(hio_cloud_data_encode_cb cb, void *user_data, k_timeout_t timeout)
@@ -996,7 +999,10 @@ int hio_cloud_recv(void)
 		return -EPERM;
 	}
 
-	ret = lock_transfer_buf(K_FOREVER);
+	/* Bounded, so that a hanging poll does not keep the lock from the senders */
+	k_timepoint_t end = sys_timepoint_calc(POLL_TIMEOUT);
+
+	ret = lock_transfer_buf(sys_timepoint_timeout(end));
 	if (ret) {
 		return ret;
 	}
@@ -1005,7 +1011,7 @@ int hio_cloud_recv(void)
 
 	hio_buf_reset(&m_transfer_buf);
 
-	ret = transfer(&m_transfer_buf, K_FOREVER, false);
+	ret = transfer(&m_transfer_buf, end, false);
 
 	if (ret) {
 		LOG_ERR("Call `transfer` failed: %d", ret);
@@ -1176,7 +1182,7 @@ int hio_cloud_firmware_update(const char *firmware)
 		return ret;
 	}
 
-	ret = transfer(&m_transfer_buf, K_FOREVER, false);
+	ret = transfer(&m_transfer_buf, sys_timepoint_calc(K_FOREVER), false);
 
 	if (ret) {
 		LOG_ERR("Call `transfer` failed: %d", ret);

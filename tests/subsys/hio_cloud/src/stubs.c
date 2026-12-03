@@ -5,9 +5,10 @@
  */
 
 /* Link stubs for the hio_cloud.c externals. Only the init handshake (CREATE
- * SESSION answered by SET SESSION) and the packets of the guarded functions
- * are functional; config/decoder/encoder uploads are skipped (no decoder and
- * encoder set, the config hash matches the session). */
+ * SESSION answered by SET SESSION), the packets of the guarded functions and a
+ * shell downlink answered by a shell uplink are functional; config/decoder/encoder
+ * uploads are skipped (no decoder and encoder set, the config hash matches the
+ * session). */
 
 #include "hio_cloud_config.h"
 #include "hio_cloud_msg.h"
@@ -84,7 +85,8 @@ int hio_cloud_msg_config_hash(uint64_t *hash)
 
 int hio_cloud_msg_unpack_dlshell(struct hio_buf *buf, struct hio_cloud_msg_dlshell *msg)
 {
-	return -ENOTSUP;
+	/* The commands are not looked at, see hio_cloud_process_dlshell() */
+	return 0;
 }
 
 int hio_cloud_msg_pack_firmware(struct hio_buf *buf, const struct hio_cloud_upfirmware *upfirmware)
@@ -118,7 +120,8 @@ int hio_cloud_process_dlconfig(struct hio_cloud_msg_dlconfig *msg)
 
 int hio_cloud_process_dlshell(struct hio_cloud_msg_dlshell *msg, struct hio_buf *buf)
 {
-	return -ENOTSUP;
+	/* The response, which hio_cloud.c sends in the same transfer */
+	return hio_buf_append_u8(buf, UL_UPLOAD_SHELL);
 }
 
 int hio_cloud_process_dlfirmware(struct hio_cloud_msg_dlfirmware *msg, struct hio_buf *buf)

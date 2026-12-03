@@ -22,8 +22,9 @@
 #define ENCODER_HASH 0x1112131415161718ULL
 #define HDR_LEN      9
 
-#define FAKE_HEAD_LEN    64
-#define FAKE_MAX_UPLINKS 4
+#define FAKE_HEAD_LEN      64
+#define FAKE_MAX_UPLINKS   4
+#define FAKE_MAX_DOWNLINKS 4
 
 /* Two-phase test_main(): suites run before and after hio_cloud_init() */
 struct test_state {
@@ -46,14 +47,18 @@ struct fake {
 	/* Recorded by the fake transport */
 	int uplink_count;
 	struct fake_uplink uplinks[FAKE_MAX_UPLINKS];
-	int downlink_count;
+	int downlink_count; /* Without the session downlink of the init */
 	k_tid_t downlink_thread;
+	k_timeout_t downlink_timeouts[FAKE_MAX_DOWNLINKS];
 
 	/* Set by the tests */
 	int init_ret;
 	int uplink_ret;
 	bool uplink_has_downlink;
-	int uplink_block; /* The next N uplinks wait for fake_release() */
+	int uplink_block;           /* The next N uplinks wait for fake_release() */
+	bool downlink_hang;         /* Downlinks wait out their timeout and fail with -ETIMEDOUT */
+	k_timeout_t downlink_delay; /* Each downlink takes this long */
+	bool downlink_shell;        /* Downlinks are shell commands, answered by a shell uplink */
 };
 
 extern struct fake g_fake;
@@ -115,6 +120,9 @@ void assert_data_msg_crc(int idx, const uint8_t *payload, size_t len);
 
 /* Asserts the transfer timeout of uplink @p idx is within [lo_ms, hi_ms] */
 void assert_timeout_in_ms(int idx, int lo_ms, int hi_ms);
+
+/* Asserts the transfer timeout of downlink @p idx is within [lo_ms, hi_ms] */
+void assert_downlink_timeout_in_ms(int idx, int lo_ms, int hi_ms);
 
 /* Asserts the cloud lock can be taken from another thread */
 void assert_lock_free(void);

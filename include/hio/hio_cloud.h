@@ -260,13 +260,18 @@ int hio_cloud_get_dfu_status(struct hio_cloud_dfu_status *status);
  *
  * Runs in the calling thread: a received config, shell commands or firmware are
  * processed here and data are passed to the callback (hio_cloud_set_callback()).
- * Further waiting downlinks are fetched by the cloud work queue. Waits for the
- * cloud lock and the transfer without a limit.
+ * Further waiting downlinks are fetched by the cloud work queue.
  *
- * @retval 0        Success, also when nothing was waiting.
- * @retval -EPERM   hio_cloud_init() has not completed.
- * @retval -EDEADLK Called from inside an encoder callback.
- * @retval <0       Transfer or processing error.
+ * Bounded by one minute: the wait for the cloud lock, the downlink and the
+ * uplink of its response share one deadline. The processing of the downlink
+ * is not limited.
+ *
+ * @retval 0          Success, also when nothing was waiting.
+ * @retval -EPERM     hio_cloud_init() has not completed.
+ * @retval -EAGAIN    The cloud lock was not free within the minute.
+ * @retval -EDEADLK   Called from inside an encoder callback.
+ * @retval -ETIMEDOUT The minute expired in the transfer.
+ * @retval <0         Another transfer or processing error.
  */
 int hio_cloud_recv(void);
 
@@ -341,6 +346,11 @@ typedef int (*hio_cloud_data_encode_cb)(zcbor_state_t *zs, void *user_data);
  * deadline expires while waiting for the lock, the callback is not called
  * (-EAGAIN); if it has expired before the transfer can start, nothing is sent
  * (-ETIMEDOUT); K_NO_WAIT therefore never sends.
+ *
+ * A poll (hio_cloud_recv(), also the one of the cloud work queue) holds the
+ * cloud lock for up to a minute plus the processing of its downlink, so a
+ * @p timeout of a minute or less can end in -EAGAIN while a poll runs, with
+ * nothing sent.
  *
  * If encoding fails, nothing is sent. Test the result with ret != 0;
  * positive values are reserved.
