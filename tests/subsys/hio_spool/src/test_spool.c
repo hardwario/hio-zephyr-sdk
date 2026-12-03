@@ -751,6 +751,61 @@ ZTEST(hio_spool, test_read_after_nonexistent_id)
 	zassert_equal(read_after(0), ids[0]);
 }
 
+ZTEST(hio_spool, test_read_after_newest_no_walk)
+{
+	static hio_spool_id ids[100];
+	hio_spool_id id;
+	char msg[32];
+	int readdirs;
+
+	g_hio_spool_config.size = ARRAY_SIZE(ids);
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		g_stub_rtc_ts = TS_BASE_S + i;
+		snprintf(msg, sizeof(msg), "message %d", i);
+		save(msg, &ids[i]);
+	}
+
+	/* Valid cache (the saves keep it) */
+	zassert_equal(count(), ARRAY_SIZE(ids));
+
+	readdirs = m_readdirs;
+	zassert_equal(hio_spool_read_after(ids[ARRAY_SIZE(ids) - 1], &id), -ENOENT);
+	zassert_equal(hio_spool_read_after(ids[ARRAY_SIZE(ids) - 1] + 1000, &id), -ENOENT);
+	zassert_equal(m_readdirs - readdirs, 0, "read_after(newest) walks the directory");
+
+	zassert_equal(read_after(ids[ARRAY_SIZE(ids) - 2]), ids[ARRAY_SIZE(ids) - 1]);
+}
+
+ZTEST(hio_spool, test_read_after_empty_no_walk)
+{
+	hio_spool_id id;
+	int readdirs;
+
+	/* An empty spool with a valid cache */
+	zassert_equal(count(), 0);
+
+	readdirs = m_readdirs;
+	zassert_equal(hio_spool_read_after(0, &id), -ENOENT);
+	zassert_equal(m_readdirs - readdirs, 0, "read_after on an empty spool walks");
+}
+
+ZTEST(hio_spool, test_read_after_invalid_cache_walks)
+{
+	hio_spool_id ids[3];
+
+	save_abc(ids);
+
+	/* Cache invalid, newest unknown (0) - must not be taken as a bound */
+	hio_spool_test_reboot();
+
+	zassert_equal(read_after(0), ids[0]);
+	zassert_equal(read_after(ids[0]), ids[1]);
+
+	hio_spool_test_reboot();
+	zassert_equal(read_after(ids[1]), ids[2]);
+}
+
 ZTEST(hio_spool, test_pop_returns_oldest_and_deletes)
 {
 	hio_spool_id ids[3], id;
@@ -1805,7 +1860,13 @@ ZTEST(hio_spool, test_read_after_early_stop)
 	zassert_equal(read_after(ids[49] + 1), ids[50]);
 	zassert_equal(m_readdirs - readdirs, 51);
 
-	/* Past the newest one: all entries and the end */
+	/* Past the newest one with the cache valid: answered from RAM */
+	readdirs = m_readdirs;
+	zassert_equal(hio_spool_read_after(ids[SORTED_COUNT - 1], &id), -ENOENT);
+	zassert_equal(m_readdirs - readdirs, 0);
+
+	/* With the cache invalid: all entries and the end */
+	hio_spool_test_reboot();
 	readdirs = m_readdirs;
 	zassert_equal(hio_spool_read_after(ids[SORTED_COUNT - 1], &id), -ENOENT);
 	zassert_equal(m_readdirs - readdirs, SORTED_COUNT + 1);

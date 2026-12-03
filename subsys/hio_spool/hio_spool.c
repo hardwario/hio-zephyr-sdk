@@ -392,6 +392,12 @@ int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
 
 	k_mutex_lock(&m_lock, K_FOREVER);
 
+	/* Nothing newer than the newest message, or nothing at all: no walk */
+	if (m_cache.valid && (!m_cache.count || after >= m_cache.newest)) {
+		k_mutex_unlock(&m_lock);
+		return -ENOENT;
+	}
+
 	ret = hio_spool_backend_next(after, id);
 	if (ret && ret != -ENOENT) {
 		cache_invalidate();

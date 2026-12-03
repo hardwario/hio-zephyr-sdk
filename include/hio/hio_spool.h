@@ -115,6 +115,12 @@ int hio_spool_peek(hio_spool_id *id);
  * result (LittleFS: the directory entries up to it), so the call costs more
  * the newer @p after is.
  *
+ * When the cached state is valid, an @p after at or past the newest known
+ * identifier (or an empty spool) answers -ENOENT from RAM without touching
+ * the storage. A change behind the spool (e.g. a file with a higher
+ * identifier added by the fs shell) shows only after an error invalidates
+ * the cache.
+ *
  * @retval 0 on success.
  * @retval -ENOENT no message newer than @p after.
  * @retval <0 other error.
