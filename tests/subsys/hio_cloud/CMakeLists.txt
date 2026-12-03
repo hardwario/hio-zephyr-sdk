@@ -53,3 +53,46 @@ target_sources(app PRIVATE
 	src/test_send_data.c
 	src/test_send_data_cb.c
 )
+
+# The spool of the cloud (CONFIG_HIO_CLOUD_SPOOL) over a RAM fake of the
+# hio_spool library (src/fake_spool.c). The fake has size 0 unless a test sets
+# it, so the suites above also run against the runtime switch.
+if(NOT DEFINED TEST_SPOOL)
+  set(TEST_SPOOL 0)
+endif()
+add_compile_definitions(TEST_SPOOL=${TEST_SPOOL})
+if(TEST_SPOOL)
+  # Default of the spool-mode item: on-failure instead of write-ahead
+  if(NOT DEFINED TEST_SPOOL_ON_FAILURE)
+    set(TEST_SPOOL_ON_FAILURE 0)
+  endif()
+  # Spool size at hio_cloud_init(), for the preload of the init work
+  if(NOT DEFINED TEST_SPOOL_INIT_SIZE)
+    set(TEST_SPOOL_INIT_SIZE 10)
+  endif()
+  add_compile_definitions(
+	TEST_SPOOL_ON_FAILURE=${TEST_SPOOL_ON_FAILURE}
+	TEST_SPOOL_INIT_SIZE=${TEST_SPOOL_INIT_SIZE}
+	CONFIG_HIO_CLOUD_SPOOL=1
+	CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT=300
+	# For the real hio_cloud_config.c
+	CONFIG_HIO_CLOUD_DEFAULT_ADDR="192.0.2.1"
+	CONFIG_HIO_CLOUD_DEFAULT_ADDR2=""
+	CONFIG_HIO_CLOUD_DEFAULT_ADDR3=""
+	CONFIG_HIO_CLOUD_DEFAULT_PORT_HASH=5002
+	CONFIG_HIO_CLOUD_DEFAULT_PORT_DTLS=5005
+	CONFIG_HIO_CLOUD_DEFAULT_FAILOVER=3
+  )
+  if(TEST_SPOOL_ON_FAILURE)
+    add_compile_definitions(CONFIG_HIO_CLOUD_SPOOL_DEFAULT_MODE_ON_FAILURE=1)
+  else()
+    add_compile_definitions(CONFIG_HIO_CLOUD_SPOOL_DEFAULT_MODE_WRITE_AHEAD=1)
+  endif()
+  target_sources(app PRIVATE
+	${HIO_CLOUD_DIR}/hio_cloud_config.c
+	${HIO_CLOUD_DIR}/hio_cloud_spool.c
+	src/fake_spool.c
+	src/test_spool_send.c
+	src/test_spool_state.c
+  )
+endif()

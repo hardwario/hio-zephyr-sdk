@@ -1,0 +1,538 @@
+/*
+ * Copyright (c) 2026 HARDWARIO a.s.
+ *
+ * SPDX-License-Identifier: LicenseRef-HARDWARIO-5-Clause
+ */
+
+/* RAM fake of the hio_spool library, see fake_spool.h */
+
+#include "fake_spool.h"
+
+/* HIO includes */
+#include <hio/hio_buf.h>
+#include <hio/hio_spool.h>
+
+/* Zephyr includes */
+#include <zephyr/kernel.h>
+#include <zephyr/sys/crc.h>
+#include <zephyr/sys/util.h>
+
+/* Standard includes */
+#include <errno.h>
+#include <stdbool.h>
+#include <string.h>
+
+#define CHUNK_SIZE 128
+
+struct slot {
+	bool used;
+	bool truncated; /* Longer than FAKE_SPOOL_SLOT_SIZE: only len and crc are valid */
+	struct fake_spool_msg msg;
+	uint8_t data[FAKE_SPOOL_SLOT_SIZE];
+};
+
+struct fake_spool g_fake_spool;
+int g_fake_spool_preload_at_init;
+
+static K_MUTEX_DEFINE(m_lock);
+static struct slot m_slots[FAKE_SPOOL_SLOTS];
+static hio_spool_id m_next_id = 1;
+static int m_fail[FAKE_SPOOL_FN_COUNT];
+
+static const char m_log_letter[FAKE_SPOOL_FN_COUNT] = {
+	[FAKE_SPOOL_SAVE] = 'S',          [FAKE_SPOOL_PEEK] = 'P',
+	[FAKE_SPOOL_READ_AFTER] = 'R',    [FAKE_SPOOL_LOAD] = 'L',
+	[FAKE_SPOOL_LOAD_CB] = 'B',       [FAKE_SPOOL_POP] = 'O',
+	[FAKE_SPOOL_DELETE] = 'D',        [FAKE_SPOOL_COUNT] = 'N',
+	[FAKE_SPOOL_CLEAR] = 'C',         [FAKE_SPOOL_CLEAR_KEEP] = 'K',
+	[FAKE_SPOOL_GET_STORED_AT] = 'T', [FAKE_SPOOL_PRELOAD] = 'I',
+};
+
+void fake_spool_reset(void)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	memset(m_slots, 0, sizeof(m_slots));
+	memset(m_fail, 0, sizeof(m_fail));
+	memset(&g_fake_spool, 0, sizeof(g_fake_spool));
+	g_fake_spool.save_ts = FAKE_SPOOL_TS;
+
+	k_mutex_unlock(&m_lock);
+}
+
+void fake_spool_fail_next(enum fake_spool_fn fn, int err)
+{
+	m_fail[fn] = err;
+}
+
+/* Counts and logs a call and takes the injected error; the lock must be held */
+static int enter(enum fake_spool_fn fn)
+{
+	int len = strlen(g_fake_spool.log);
+	int err = m_fail[fn];
+
+	g_fake_spool.calls[fn]++;
+
+	if (m_log_letter[fn] && len < FAKE_SPOOL_LOG_MAX) {
+		g_fake_spool.log[len] = m_log_letter[fn];
+	}
+
+	m_fail[fn] = 0;
+
+	return err;
+}
+
+static struct slot *find(hio_spool_id id)
+{
+	for (int i = 0; i < FAKE_SPOOL_SLOTS; i++) {
+		if (m_slots[i].used && m_slots[i].msg.id == id) {
+			return &m_slots[i];
+		}
+	}
+
+	return NULL;
+}
+
+/* The oldest message newer than @p after (0: the oldest one) */
+static struct slot *first_after(hio_spool_id after)
+{
+	struct slot *found = NULL;
+
+	for (int i = 0; i < FAKE_SPOOL_SLOTS; i++) {
+		struct slot *s = &m_slots[i];
+
+		if (s->used && s->msg.id > after && (!found || s->msg.id < found->msg.id)) {
+			found = s;
+		}
+	}
+
+	return found;
+}
+
+static int stored(void)
+{
+	int count = 0;
+
+	for (int i = 0; i < FAKE_SPOOL_SLOTS; i++) {
+		count += m_slots[i].used;
+	}
+
+	return count;
+}
+
+static struct slot *free_slot(void)
+{
+	for (int i = 0; i < FAKE_SPOOL_SLOTS; i++) {
+		if (!m_slots[i].used) {
+			return &m_slots[i];
+		}
+	}
+
+	return NULL;
+}
+
+static hio_spool_id put(struct slot *s, const void *buf, size_t len, int64_t stored_at)
+{
+	memset(s, 0, sizeof(*s));
+	s->used = true;
+	s->truncated = len > sizeof(s->data);
+	s->msg.id = m_next_id++;
+	s->msg.len = len;
+	s->msg.crc = crc32_ieee(buf, len);
+	s->msg.stored_at = stored_at;
+	memcpy(s->data, buf, MIN(len, sizeof(s->data)));
+
+	return s->msg.id;
+}
+
+/* -ENODATA for an empty message, -EIO for one the slot could not keep */
+static int check_readable(const struct slot *s)
+{
+	if (!s->msg.len) {
+		return -ENODATA;
+	}
+
+	if (s->truncated) {
+		return -EIO;
+	}
+
+	return 0;
+}
+
+int fake_spool_add(const void *buf, size_t len, int64_t stored_at, hio_spool_id *id)
+{
+	int ret = 0;
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	struct slot *s = free_slot();
+
+	if (!s) {
+		ret = -ENOSPC;
+	} else {
+		hio_spool_id new_id = put(s, buf, len, stored_at);
+
+		if (id) {
+			*id = new_id;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int fake_spool_stored(void)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+	int count = stored();
+	k_mutex_unlock(&m_lock);
+
+	return count;
+}
+
+const struct fake_spool_msg *fake_spool_msg(int index)
+{
+	const struct fake_spool_msg *msg = NULL;
+	hio_spool_id after = 0;
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	for (int i = 0; i <= index; i++) {
+		struct slot *s = first_after(after);
+
+		if (!s) {
+			msg = NULL;
+			break;
+		}
+
+		msg = &s->msg;
+		after = s->msg.id;
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return msg;
+}
+
+bool fake_spool_has(hio_spool_id id)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+	bool has = find(id) != NULL;
+	k_mutex_unlock(&m_lock);
+
+	return has;
+}
+
+/* ---- The library API ---- */
+
+static int drop_oldest(void)
+{
+	struct slot *s = first_after(0);
+
+	if (!s) {
+		return -ENOSPC;
+	}
+
+	s->used = false;
+
+	return 0;
+}
+
+static int save_locked(const void *buf, size_t len, hio_spool_id *id)
+{
+	if (!buf || !len) {
+		return -EINVAL;
+	}
+
+	if (g_fake_spool.size <= 0) {
+		return -ENOSPC;
+	}
+
+	if (g_fake_spool.rtc_unset) {
+		return -EAGAIN;
+	}
+
+	/* The spool holds `size` messages */
+	while (stored() >= g_fake_spool.size) {
+		if (g_fake_spool.drop_new || drop_oldest()) {
+			return -ENOSPC;
+		}
+	}
+
+	/* The storage is full */
+	struct slot *s = free_slot();
+
+	if (!s) {
+		if (g_fake_spool.drop_new || drop_oldest()) {
+			return -ENOSPC;
+		}
+
+		s = free_slot();
+	}
+
+	hio_spool_id new_id = put(s, buf, len, g_fake_spool.save_ts);
+
+	if (id) {
+		*id = new_id;
+	}
+
+	return 0;
+}
+
+int hio_spool_save(const void *buf, size_t len, hio_spool_id *id)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_SAVE);
+
+	if (!ret) {
+		ret = save_locked(buf, len, id);
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_peek(hio_spool_id *id)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_PEEK);
+
+	if (!ret) {
+		struct slot *s = first_after(0);
+
+		if (s) {
+			*id = s->msg.id;
+		} else {
+			ret = -ENOENT;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_READ_AFTER);
+
+	if (!ret) {
+		struct slot *s = first_after(after);
+
+		if (s) {
+			*id = s->msg.id;
+		} else {
+			ret = -ENOENT;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+/* Appends the message to @p buf, which is untouched on error */
+static int load_locked(struct slot *s, struct hio_buf *buf)
+{
+	int ret = check_readable(s);
+
+	if (ret) {
+		return ret;
+	}
+
+	if (hio_buf_append_mem(buf, s->data, s->msg.len)) {
+		return -EFBIG;
+	}
+
+	return 0;
+}
+
+int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_LOAD);
+
+	if (!ret) {
+		struct slot *s = find(id);
+
+		ret = s ? load_locked(s, buf) : -ENOENT;
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_LOAD_CB);
+	struct slot *s = ret ? NULL : find(id);
+
+	if (!ret && !s) {
+		ret = -ENOENT;
+	}
+
+	if (!ret) {
+		ret = check_readable(s);
+	}
+
+	/* The callback runs with the lock held, as in the library */
+	for (size_t off = 0; !ret && off < s->msg.len; off += CHUNK_SIZE) {
+		ret = cb(&s->data[off], MIN(CHUNK_SIZE, s->msg.len - off), user_data);
+		if (ret > 0) {
+			ret = 0;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_pop(struct hio_buf *buf, hio_spool_id *id)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_POP);
+	struct slot *s = first_after(0);
+
+	if (ret) {
+		*id = s ? s->msg.id : 0;
+	} else if (!s) {
+		ret = -ENOENT;
+	} else {
+		*id = s->msg.id;
+		ret = load_locked(s, buf);
+		if (!ret) {
+			s->used = false;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_delete(hio_spool_id id)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_DELETE);
+
+	if (!ret) {
+		struct slot *s = find(id);
+
+		if (s) {
+			s->used = false;
+		} else {
+			ret = -ENOENT;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_count(int *count)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_COUNT);
+
+	if (!ret) {
+		*count = stored();
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+static void clear_locked(const hio_spool_id *keep)
+{
+	for (int i = 0; i < FAKE_SPOOL_SLOTS; i++) {
+		if (!keep || m_slots[i].msg.id != *keep) {
+			m_slots[i].used = false;
+		}
+	}
+}
+
+int hio_spool_clear(void)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_CLEAR);
+
+	if (!ret) {
+		clear_locked(NULL);
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_clear_keep(const hio_spool_id *keep)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_CLEAR_KEEP);
+
+	if (!ret) {
+		clear_locked(keep);
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_get_stored_at(hio_spool_id id, int64_t *stored_at)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_GET_STORED_AT);
+
+	if (!ret) {
+		struct slot *s = find(id);
+
+		if (s) {
+			*stored_at = s->msg.stored_at;
+		} else {
+			ret = -ENOENT;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_preload(void)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_PRELOAD);
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_get_size(void)
+{
+	/* Without the lock, as in the library */
+	g_fake_spool.calls[FAKE_SPOOL_GET_SIZE]++;
+
+	return g_fake_spool.size;
+}

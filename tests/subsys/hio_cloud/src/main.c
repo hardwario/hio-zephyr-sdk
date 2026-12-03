@@ -5,6 +5,9 @@
  */
 
 #include "fake_backend.h"
+#if TEST_SPOOL
+#include "fake_spool.h"
+#endif
 
 /* HIO includes */
 #include <hio/hio_cloud.h>
@@ -13,6 +16,9 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/ztest.h>
+
+/* Standard includes */
+#include <errno.h>
 
 static struct hio_cloud_options m_options = {
 	.decoder_hash = HASH,
@@ -34,6 +40,13 @@ void test_main(void)
 	/* Before the init, which confirms a firmware update */
 	mock_fw_setup();
 
+#if TEST_SPOOL
+	/* The init work preloads an active spool; its error must not stop the init */
+	fake_spool_reset();
+	g_fake_spool.size = TEST_SPOOL_INIT_SIZE;
+	fake_spool_fail_next(FAKE_SPOOL_PRELOAD, -EIO);
+#endif
+
 	int ret = hio_cloud_init(&m_options);
 
 	if (!ret) {
@@ -43,6 +56,10 @@ void test_main(void)
 	if (ret) {
 		printk("hio_cloud init failed: %d\n", ret);
 	}
+
+#if TEST_SPOOL
+	g_fake_spool_preload_at_init = g_fake_spool.calls[FAKE_SPOOL_PRELOAD];
+#endif
 
 	state.started = !ret;
 

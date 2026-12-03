@@ -21,6 +21,13 @@ extern "C" {
 /** Size of the cloud transfer buffer, set by CONFIG_HIO_CLOUD_TRANSFER_BUF_SIZE. */
 #define HIO_CLOUD_TRANSFER_BUF_SIZE CONFIG_HIO_CLOUD_TRANSFER_BUF_SIZE
 
+/**
+ * Result of a send function: the message was not sent, but it is stored in
+ * the spool (CONFIG_HIO_CLOUD_SPOOL) and goes out with a later send. A
+ * positive value, so that a test with ret != 0 still sees a failed send.
+ */
+#define HIO_CLOUD_SEND_SPOOLED 1
+
 struct hio_cloud_options {
 	uint64_t decoder_hash;
 	uint64_t encoder_hash;
@@ -144,13 +151,22 @@ int hio_cloud_poll_immediately(void);
  * only. A downlink announced by the cloud is fetched later by the cloud work
  * queue, not by this call.
  *
+ * With CONFIG_HIO_CLOUD_SPOOL and the spool active (the `size` item of the
+ * `spool` config module above 0), the send makes the spool calls in the
+ * calling thread: its stack must hold hio_spool_save() (about 3.6 KiB on an
+ * nRF9151 build, see hio_spool.h) on top of the frames of the caller and of
+ * this function.
+ *
  * @param buf     Payload of the data message.
  * @param len     Length of the payload, at most HIO_CLOUD_TRANSFER_BUF_SIZE
  *                minus the 9 byte packet header.
- * @param timeout Deadline for the transfer; K_FOREVER never gives up.
+ * @param timeout Deadline for the transfer; K_FOREVER never gives up and is
+ *                refused while the spool is active.
  *
  * @retval 0        Sent.
- * @retval -EINVAL  @p buf is NULL or @p len is zero.
+ * @retval -EINVAL  @p buf is NULL or @p len is zero, or @p timeout is
+ *                  K_FOREVER while the spool is active (nothing is done, the
+ *                  cloud lock is not taken).
  * @retval -EPERM   hio_cloud_init() has not completed.
  * @retval -EDEADLK Called from inside an encoder callback.
  * @retval -ENOSPC  The payload does not fit the transfer buffer.
@@ -161,6 +177,11 @@ int hio_cloud_send_data(const void *buf, size_t len, k_timeout_t timeout);
 /**
  * @brief Send data to the cloud. Equivalent to @ref hio_cloud_send_data with
  *        K_FOREVER.
+ *
+ * While the spool is active (CONFIG_HIO_CLOUD_SPOOL and the `size` item of
+ * the `spool` config module above 0), the timeout is the `spool-send-timeout`
+ * item of the `cloud` config module instead (default
+ * CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT, 300 s), as K_FOREVER is refused then.
  *
  * @deprecated Use @ref hio_cloud_send_data with an explicit timeout.
  *
@@ -355,13 +376,22 @@ typedef int (*hio_cloud_data_encode_cb)(zcbor_state_t *zs, void *user_data);
  * If encoding fails, nothing is sent. Test the result with ret != 0;
  * positive values are reserved.
  *
+ * With CONFIG_HIO_CLOUD_SPOOL and the spool active (the `size` item of the
+ * `spool` config module above 0), K_FOREVER is refused and the send makes the
+ * spool calls in the calling thread after @p cb returned: on top of the frames
+ * of the caller and of this function, its stack must hold hio_spool_save()
+ * (about 3.6 KiB on an nRF9151 build, see hio_spool.h) as well as the
+ * encoding done by @p cb.
+ *
  * @param cb        Encoder callback, see hio_cloud_data_encode_cb.
  * @param user_data Passed to @p cb.
  * @param timeout   Deadline for the lock wait; the rest is the transfer timeout.
  *
  * @retval 0          Sent.
  * @retval -EINVAL    @p cb is NULL, the callback returned a positive value or
- *                    encoded an empty payload.
+ *                    encoded an empty payload, or @p timeout is K_FOREVER
+ *                    while the spool is active (the callback is not called,
+ *                    the cloud lock is not taken).
  * @retval -EPERM     hio_cloud_init() has not completed.
  * @retval -EAGAIN    The deadline expired while waiting for the cloud lock;
  *                    the callback was not called.

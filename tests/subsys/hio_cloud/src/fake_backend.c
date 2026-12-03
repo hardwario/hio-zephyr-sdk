@@ -7,6 +7,9 @@
 /* Fake transport behind the hio_cloud backend seam and shared test helpers */
 
 #include "fake_backend.h"
+#if TEST_SPOOL
+#include "fake_spool.h"
+#endif
 
 #include "hio_cloud_backend.h"
 #include "hio_cloud_msg.h"
@@ -64,6 +67,10 @@ void fake_before(void *fixture)
 	/* Deferred poll work of a previous test must not leak into this one */
 	settle();
 	fake_reset();
+#if TEST_SPOOL
+	/* Size 0: the suites of the API without the spool check the runtime switch */
+	fake_spool_reset();
+#endif
 }
 
 void fake_release(void)

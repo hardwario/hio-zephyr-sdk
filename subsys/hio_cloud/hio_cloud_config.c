@@ -36,6 +36,21 @@ static const char *m_enum_mode_items[] = {
 };
 /* clang-format on */
 
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+#if defined(CONFIG_HIO_CLOUD_SPOOL_DEFAULT_MODE_ON_FAILURE)
+#define DEFAULT_SPOOL_MODE HIO_CLOUD_SPOOL_MODE_ON_FAILURE
+#else
+#define DEFAULT_SPOOL_MODE HIO_CLOUD_SPOOL_MODE_WRITE_AHEAD
+#endif
+
+/* clang-format off */
+static const char *m_enum_spool_mode_items[] = {
+	[HIO_CLOUD_SPOOL_MODE_WRITE_AHEAD] = "write-ahead",
+	[HIO_CLOUD_SPOOL_MODE_ON_FAILURE] = "on-failure",
+};
+/* clang-format on */
+#endif
+
 static struct hio_config_item m_config_items[] = {
 	HIO_CONFIG_ITEM_ENUM("protocol", m_config_interim.protocol, m_enum_mode_items,
 			     "transfer protocol", HIO_CLOUD_PROTOCOL_FLAP_HASH),
@@ -57,6 +72,15 @@ static struct hio_config_item m_config_items[] = {
 			    "consecutive failed send_recv attempts before switching "
 			    "address (0 = disabled)",
 			    CONFIG_HIO_CLOUD_DEFAULT_FAILOVER),
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+	HIO_CONFIG_ITEM_ENUM("spool-mode", m_config_interim.spool_mode, m_enum_spool_mode_items,
+			     "when to store a data message: write-ahead (before each send) or "
+			     "on-failure (after a failed send)",
+			     DEFAULT_SPOOL_MODE),
+	HIO_CONFIG_ITEM_INT("spool-send-timeout", m_config_interim.spool_send_timeout, 10, 86400,
+			    "timeout of hio_cloud_send() with the spool active [s]",
+			    CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT),
+#endif
 };
 
 int hio_cloud_config_init(void)

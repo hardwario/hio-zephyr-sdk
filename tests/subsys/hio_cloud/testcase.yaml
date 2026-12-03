@@ -45,3 +45,23 @@ tests:
       - native_sim
     integration_platforms:
       - native_sim
+  # The spool of the cloud over a RAM fake of hio_spool, write-ahead by default
+  hio_cloud.send.spool:
+    tags: hio hio_cloud
+    extra_args:
+      - TEST_SPOOL=1
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim
+  # The same with on-failure by default and the spool disabled (size 0) at the init
+  hio_cloud.send.spool_of:
+    tags: hio hio_cloud
+    extra_args:
+      - TEST_SPOOL=1
+      - TEST_SPOOL_ON_FAILURE=1
+      - TEST_SPOOL_INIT_SIZE=0
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim

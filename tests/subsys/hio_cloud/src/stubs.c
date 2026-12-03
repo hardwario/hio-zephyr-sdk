@@ -134,10 +134,44 @@ void hio_cloud_process_get_dfu_status(struct hio_cloud_dfu_status *status)
 	memset(status, 0, sizeof(*status));
 }
 
+#if TEST_SPOOL
+/* The real hio_cloud_config.c (the spool items): its module is captured for
+ * test_config_spool_items and gets the defaults, as the real registration
+ * without stored settings */
+const struct hio_config *g_stub_config_module;
+
+int hio_config_register(struct hio_config *module)
+{
+	g_stub_config_module = module;
+
+	for (int i = 0; i < module->nitems; i++) {
+		const struct hio_config_item *item = &module->items[i];
+
+		switch (item->type) {
+		case HIO_CONFIG_TYPE_INT:
+			*(int *)item->variable = item->default_int;
+			break;
+		case HIO_CONFIG_TYPE_ENUM:
+			memcpy(item->variable, &item->default_enum, item->size);
+			break;
+		case HIO_CONFIG_TYPE_STRING:
+			strncpy(item->variable, item->default_string, item->size - 1);
+			break;
+		default:
+			break;
+		}
+	}
+
+	memcpy(module->final, module->interim, module->size);
+
+	return 0;
+}
+#else
 int hio_cloud_config_init(void)
 {
 	return 0;
 }
+#endif
 
 int hio_info_get_serial_number_uint32(uint32_t *serial_number)
 {

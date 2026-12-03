@@ -17,6 +17,9 @@
 #include <hio/hio_config.h>
 #include <hio/hio_info.h>
 #include <hio/hio_rtc.h>
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+#include <hio/hio_spool.h>
+#endif
 
 /* Zephyr includes */
 #include <zephyr/kernel.h>
@@ -99,6 +102,31 @@ static int lock_transfer_buf(k_timeout_t timeout)
 	}
 
 	return 0;
+}
+
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+/* The spool takes the data messages: its `size` config item is above 0 */
+static bool spool_active(void)
+{
+	return hio_spool_get_size() > 0;
+}
+#endif
+
+/* K_FOREVER is refused while the spool is active: a send would block for the
+ * whole outage instead of leaving its message to the spool. Checked before the
+ * cloud lock and the encode callback. */
+static bool forever_refused(k_timeout_t timeout)
+{
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+	if (K_TIMEOUT_EQ(timeout, K_FOREVER) && spool_active()) {
+		LOG_ERR("K_FOREVER is not allowed with the spool active");
+		return true;
+	}
+#else
+	ARG_UNUSED(timeout);
+#endif
+
+	return false;
 }
 
 static int process_downlink(struct hio_buf *buf, struct hio_buf *upbuf)
@@ -673,9 +701,30 @@ static int init_step(const char *name, int (*step)(void))
 	}
 }
 
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+/* Reads the spool state into RAM on the cloud thread, so that the first save
+ * does not walk the spool directory inside the deadline of a send. Before
+ * m_lock, which the init then holds until the session is set up. */
+static void spool_preload(void)
+{
+	if (!spool_active()) {
+		return;
+	}
+
+	int ret = hio_spool_preload();
+	if (ret) {
+		LOG_ERR("Call `hio_spool_preload` failed: %d", ret);
+	}
+}
+#endif
+
 static void init_work_handler(struct k_work *work)
 {
 	LOG_INF("Initializing Start");
+
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+	spool_preload();
+#endif
 
 	k_mutex_lock(&m_lock, K_FOREVER);
 
@@ -861,7 +910,16 @@ int hio_cloud_poll_immediately(void)
 
 int hio_cloud_send(const void *buf, size_t len)
 {
-	return hio_cloud_send_data(buf, len, K_FOREVER);
+	k_timeout_t timeout = K_FOREVER;
+
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+	/* K_FOREVER is refused with the spool active */
+	if (spool_active()) {
+		timeout = K_SECONDS(g_hio_cloud_config.spool_send_timeout);
+	}
+#endif
+
+	return hio_cloud_send_data(buf, len, timeout);
 }
 
 /* Common exit of the send functions: releases m_lock (taken by the caller) and
@@ -911,7 +969,7 @@ int hio_cloud_send_data(const void *buf, size_t len, k_timeout_t timeout)
 {
 	int ret;
 
-	if (!buf || !len) {
+	if (!buf || !len || forever_refused(timeout)) {
 		return -EINVAL;
 	}
 
@@ -969,7 +1027,7 @@ int hio_cloud_send_data_cb(hio_cloud_data_encode_cb cb, void *user_data, k_timeo
 {
 	int ret;
 
-	if (!cb) {
+	if (!cb || forever_refused(timeout)) {
 		return -EINVAL;
 	}
 

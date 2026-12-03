@@ -20,6 +20,15 @@ enum hio_cloud_protocol {
 	HIO_CLOUD_PROTOCOL_FLAP_DTLS,
 };
 
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+enum hio_cloud_spool_mode {
+	/* Store every data message before sending it, delete it once sent */
+	HIO_CLOUD_SPOOL_MODE_WRITE_AHEAD = 0,
+	/* Store a data message only when its send failed */
+	HIO_CLOUD_SPOOL_MODE_ON_FAILURE = 1,
+};
+#endif
+
 struct hio_cloud_config {
 	enum hio_cloud_protocol protocol;
 	char addr[40];
@@ -28,6 +37,11 @@ struct hio_cloud_config {
 	int port_signed;
 	int port_dtls;
 	int failover;
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+	enum hio_cloud_spool_mode spool_mode;
+	/* Transfer timeout of hio_cloud_send() with an active spool [s] */
+	int spool_send_timeout;
+#endif
 };
 
 extern struct hio_cloud_config g_hio_cloud_config;

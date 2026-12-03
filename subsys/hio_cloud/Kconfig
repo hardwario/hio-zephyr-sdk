@@ -118,6 +118,53 @@ config HIO_CLOUD_ENCODE_ZCBOR_STATES
 	  (zcbor ran out of backup states: messages nested deeper with
 	  canonical encoding or bstr wrapping), decrease it to save stack.
 
+config HIO_CLOUD_SPOOL
+	bool "Store unsent data messages in the spool"
+	depends on HIO_CONFIG && HIO_RTC && FILE_SYSTEM_LITTLEFS
+	select HIO_SPOOL
+	help
+	  Data messages that are not sent go to the message spool (hio_spool)
+	  and are sent later. The spool is active while the `size` item of the
+	  `spool` config module is above 0; then the send functions refuse
+	  K_FOREVER with -EINVAL and hio_cloud_send() gives up after the
+	  `spool-send-timeout` item of the `cloud` config module. The calling
+	  thread needs the stack of the spool calls, see hio_spool.h.
+
+if HIO_CLOUD_SPOOL
+
+choice HIO_CLOUD_SPOOL_DEFAULT_MODE
+	prompt "Default spool mode"
+	default HIO_CLOUD_SPOOL_DEFAULT_MODE_WRITE_AHEAD
+	help
+	  Default of the `spool-mode` item of the `cloud` config module.
+
+config HIO_CLOUD_SPOOL_DEFAULT_MODE_WRITE_AHEAD
+	bool "write-ahead"
+	help
+	  Store every data message before sending it and delete it once sent.
+	  Costs a write and a delete in the spool per send; on flash with
+	  64 KiB erase blocks, a block erase each time. With the spool full and
+	  `on-full` drop-oldest, the save drops the oldest stored message also
+	  when the send then succeeds.
+
+config HIO_CLOUD_SPOOL_DEFAULT_MODE_ON_FAILURE
+	bool "on-failure"
+	help
+	  Store a data message only after its send failed.
+
+endchoice
+
+config HIO_CLOUD_SPOOL_SEND_TIMEOUT
+	int "Default timeout of hio_cloud_send() with the spool active [s]"
+	default 300
+	range 10 86400
+	help
+	  Default of the `spool-send-timeout` item of the `cloud` config
+	  module: the timeout hio_cloud_send() passes to hio_cloud_send_data()
+	  instead of K_FOREVER while the spool is active.
+
+endif # HIO_CLOUD_SPOOL
+
 config AT_MONITOR_HEAP_SIZE
 	int "AT_MONITOR_HEAP_SIZE"
 	default 1024
