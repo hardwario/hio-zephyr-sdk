@@ -32,9 +32,9 @@ extern "C" {
  * Spool (CONFIG_HIO_CLOUD_SPOOL)
  *
  * While the `size` item of the `spool` config module is above 0, the data
- * messages of hio_cloud_send_data(), hio_cloud_send() and
- * hio_cloud_send_data_cb() go through the spool (hio_spool), as the
- * `spool-mode` item of the `cloud` config module says:
+ * messages of hio_cloud_send_data(), hio_cloud_send(), hio_cloud_send_data_cb()
+ * and hio_cloud_send_data_cb_spool_cb() go through the spool (hio_spool), as
+ * the `spool-mode` item of the `cloud` config module says:
  *
  * - write-ahead: a message is stored before its transfer and deleted once
  *   sent. A message that cannot be stored (also when the RTC is not set) is
@@ -392,7 +392,8 @@ int hio_cloud_cbor_ncellmeas_put(zcbor_state_t *zs, const struct hio_lte_ncellme
  *
  * The callback runs in the caller's thread with the cloud lock held. Calling
  * hio_cloud_send_data(), hio_cloud_send(), hio_cloud_send_data_cb(),
- * hio_cloud_recv() or hio_cloud_firmware_update() from it fails with -EDEADLK;
+ * hio_cloud_send_data_cb_spool_cb(), hio_cloud_recv() or
+ * hio_cloud_firmware_update() from it fails with -EDEADLK;
  * other blocking cloud calls (e.g. hio_cloud_wait_initialized()) may deadlock.
  * Do not take a lock whose holder may call the cloud API.
  *
@@ -481,6 +482,53 @@ typedef int (*hio_cloud_data_encode_cb)(zcbor_state_t *zs, void *user_data);
  *                    error.
  */
 int hio_cloud_send_data_cb(hio_cloud_data_encode_cb cb, void *user_data, k_timeout_t timeout);
+
+/**
+ * @brief Send a data message like hio_cloud_send_data_cb(), storing a
+ *        variant of it encoded by another callback.
+ *
+ * For a message whose stored copy should differ from the one sent, usually
+ * to be smaller (e.g. without the data that is stale by the time a stored
+ * message goes out). With the spool active, @p spool_cb encodes the message
+ * that is stored, @p data_cb the message that is sent now; a stored message
+ * goes out later as stored. Each callback is called at most once, in the
+ * caller's thread with the cloud lock held, with the same @p user_data and
+ * the same rules (see hio_cloud_data_encode_cb):
+ *
+ * - write-ahead: @p spool_cb, its message is stored, then @p data_cb, its
+ *   message is sent; the stored one is deleted once sent. When @p data_cb
+ *   fails after the store, the stored message stays and the result is
+ *   HIO_CLOUD_SEND_SPOOLED.
+ * - on-failure: @p data_cb, its message is sent; only when the transfer
+ *   fails (or the deadline expired while @p data_cb encoded), @p spool_cb,
+ *   its message is stored.
+ * - With no time left for the transfer (K_NO_WAIT), only @p spool_cb, its
+ *   message is stored.
+ *
+ * An error of @p spool_cb is not returned: the message is handled as one
+ * that cannot be stored (write-ahead sends it without the spool, on-failure
+ * returns the transfer error, -ETIMEDOUT with no time left).
+ *
+ * @p spool_cb is never called while the spool is inactive (without
+ * CONFIG_HIO_CLOUD_SPOOL, or with the `size` item of the `spool` config
+ * module 0); with @p spool_cb NULL or the spool inactive, this is
+ * hio_cloud_send_data_cb() with @p data_cb.
+ *
+ * @param data_cb   Encoder callback of the message sent now.
+ * @param spool_cb  Encoder callback of the message stored, NULL for the
+ *                  message of @p data_cb.
+ * @param user_data Passed to both callbacks.
+ * @param timeout   As for hio_cloud_send_data_cb().
+ *
+ * @retval 0          Sent.
+ * @retval HIO_CLOUD_SEND_SPOOLED Not sent, stored in the spool.
+ * @retval -EINVAL    @p data_cb is NULL; otherwise as for
+ *                    hio_cloud_send_data_cb().
+ * @retval <0         As for hio_cloud_send_data_cb(), about @p data_cb.
+ */
+int hio_cloud_send_data_cb_spool_cb(hio_cloud_data_encode_cb data_cb,
+				    hio_cloud_data_encode_cb spool_cb, void *user_data,
+				    k_timeout_t timeout);
 
 /**
  * @brief Get the number of free bytes left for the payload.

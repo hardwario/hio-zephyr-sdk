@@ -415,6 +415,48 @@ ZTEST(hio_cloud_send_data_cb, test_transfer_error)
 	assert_lock_free();
 }
 
+#if !TEST_SPOOL
+/* Calls of cb_spool_variant() */
+static int m_spool_calls;
+
+/* Encodes {2: 3}, which must never be sent without the spool */
+static int cb_spool_variant(zcbor_state_t *zs, void *user_data)
+{
+	ARG_UNUSED(user_data);
+	m_spool_calls++;
+
+	return hio_cloud_cbor_put_raw(zs, g_payload2, sizeof(g_payload2));
+}
+
+ZTEST(hio_cloud_send_data_cb, test_spool_cb_without_spool_kconfig)
+{
+	struct cb_ctx ctx = {0};
+
+	m_spool_calls = 0;
+
+	/* Without CONFIG_HIO_CLOUD_SPOOL: the path of hio_cloud_send_data_cb() */
+	zassert_ok(hio_cloud_send_data_cb(cb_map_1_42, &ctx, K_FOREVER));
+	zassert_ok(hio_cloud_send_data_cb_spool_cb(cb_map_1_42, cb_spool_variant, &ctx, K_FOREVER));
+	zassert_equal_ptr(m_last_user_data, &ctx);
+
+	zassert_equal(g_fake.uplink_count, 2);
+	assert_data_msg_crc(0, g_payload, sizeof(g_payload));
+	assert_data_msg_crc(1, g_payload, sizeof(g_payload));
+	zassert_true(K_TIMEOUT_EQ(g_fake.uplinks[1].timeout, K_FOREVER));
+
+	/* A failed transfer neither calls it */
+	g_fake.uplink_ret = -EIO;
+	zassert_equal(
+		hio_cloud_send_data_cb_spool_cb(cb_map_1_42, cb_spool_variant, &ctx, K_SECONDS(10)),
+		-EIO);
+
+	zassert_equal(m_spool_calls, 0);
+	zassert_equal(ctx.calls, 3);
+	zassert_equal(g_fake.uplink_count, 3);
+	assert_lock_free();
+}
+#endif
+
 /* ---- Cloud API called from the callback ---- */
 
 /* Differs from g_payload in the first byte: the transfer buffer reset only

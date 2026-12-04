@@ -93,6 +93,7 @@ if(TEST_SPOOL)
 	${HIO_CLOUD_DIR}/hio_cloud_config.c
 	${HIO_CLOUD_DIR}/hio_cloud_spool.c
 	src/fake_spool.c
+	src/test_spool_cb.c
 	src/test_spool_drain.c
 	src/test_spool_send.c
 	src/test_spool_state.c

@@ -971,6 +971,26 @@ static int send_transfer(k_timepoint_t end)
 	return ret;
 }
 
+/* Encodes the data message of @p cb with @p user_data into m_transfer_buf,
+ * replacing what it held; m_lock must be held. The callback runs with
+ * m_encoding set, so that a cloud call from it fails with -EDEADLK. */
+static int encode_cb(hio_cloud_data_encode_cb cb, void *user_data)
+{
+	int ret;
+
+	hio_buf_reset(&m_transfer_buf);
+
+	m_encoding = true;
+	ret = hio_cloud_msg_pack_data_cb(&m_transfer_buf, m_options->decoder_hash, cb, user_data);
+	m_encoding = false;
+
+	if (ret) {
+		LOG_ERR("Call `hio_cloud_msg_pack_data_cb` failed: %d", ret);
+	}
+
+	return ret;
+}
+
 #if defined(CONFIG_HIO_CLOUD_SPOOL)
 /* Longest wait for the spool lock after a transfer: the delete of the sent
  * message and the save after a failure. An export holds the lock while its
@@ -1283,54 +1303,111 @@ static void spool_drain(k_timepoint_t end)
 	}
 }
 
-/* With no time left for the transfer: stores the message in m_transfer_buf,
- * waiting at most SPOOL_LOCK_TIMEOUT for the spool lock.
+/* Puts the variant of the message to store into m_transfer_buf: the one of
+ * @p spool_cb with @p user_data; without @p spool_cb, m_transfer_buf holds the
+ * message to send, which is the one stored then. m_lock must be held.
+ *
+ * @retval 0  m_transfer_buf holds the variant to store.
+ * @retval <0 @p spool_cb failed: the message cannot be stored. */
+static int encode_spool_variant(hio_cloud_data_encode_cb spool_cb, void *user_data)
+{
+	if (!spool_cb) {
+		return 0;
+	}
+
+	int ret = encode_cb(spool_cb, user_data);
+
+	if (ret) {
+		LOG_WRN("Spool variant not encoded, message not stored");
+	}
+
+	return ret;
+}
+
+/* With no time left for the transfer: stores the message (its variant of
+ * @p spool_cb, see encode_spool_variant()), waiting at most
+ * SPOOL_LOCK_TIMEOUT for the spool lock.
  *
  * @retval HIO_CLOUD_SEND_SPOOLED Stored.
  * @retval -ETIMEDOUT             Not stored either. */
-static int spool_store_no_time(void)
+static int spool_store_no_time(hio_cloud_data_encode_cb spool_cb, void *user_data)
 {
 	hio_spool_id id = 0;
 
 	LOG_WRN("No time left for the transfer");
 
-	if (spool_store_current(SPOOL_LOCK_TIMEOUT, false, &id)) {
+	if (encode_spool_variant(spool_cb, user_data) ||
+	    spool_store_current(SPOOL_LOCK_TIMEOUT, false, &id)) {
 		return -ETIMEDOUT;
 	}
 
 	return HIO_CLOUD_SEND_SPOOLED;
 }
 
-/* Sends the data message in m_transfer_buf with the spool active, as the
- * `spool-mode` config item says; m_lock must be held. With no time left for
- * the transfer the message is stored, in both modes. @p spool_cb with
- * @p user_data encodes the variant to store instead (not used yet, NULL).
+/* write-ahead with no time left for the transfer after the save of the
+ * message: @p save_ret and @p id of spool_store_current().
+ *
+ * @retval HIO_CLOUD_SEND_SPOOLED Stored (the message stays).
+ * @retval -ETIMEDOUT             Not stored. */
+static int spool_wa_no_time(int save_ret, hio_spool_id id)
+{
+	LOG_WRN("No time left for the transfer after the save");
+
+	if (save_ret) {
+		return -ETIMEDOUT;
+	}
+
+	spool_finish_transfer(id, -ETIMEDOUT);
+
+	return HIO_CLOUD_SEND_SPOOLED;
+}
+
+/* Sends a data message with the spool active, as the `spool-mode` config item
+ * says; m_lock must be held. m_transfer_buf holds the message, unless
+ * @p data_cb with @p user_data encodes it here. @p spool_cb with @p user_data
+ * (only with @p data_cb) encodes the variant to store; without it, the
+ * message sent is the one stored. Each callback is called at most once, and
+ * with @p spool_cb the message of @p data_cb is never stored. With no time
+ * left for the transfer the message is stored, in both modes.
  *
  * @retval 0                      Sent.
  * @retval HIO_CLOUD_SEND_SPOOLED Not sent, stored.
- * @retval <0                     Neither sent nor stored: the transfer error,
- *                                -ETIMEDOUT with no time left. */
-static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb spool_cb, void *user_data)
+ * @retval <0                     Neither sent nor stored: the error of
+ *                                @p data_cb, the transfer error, -ETIMEDOUT
+ *                                with no time left. */
+static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb data_cb,
+			hio_cloud_data_encode_cb spool_cb, void *user_data)
 {
+	bool write_ahead = g_hio_cloud_config.spool_mode != HIO_CLOUD_SPOOL_MODE_ON_FAILURE;
 	hio_spool_id id = 0;
 	int ret;
 
-	ARG_UNUSED(spool_cb);
-	ARG_UNUSED(user_data);
+	/* The message to send first, unless it is not the one stored and
+	 * write-ahead stores first, or there is no time to send it */
+	if (data_cb && (!spool_cb || (!write_ahead && !sys_timepoint_expired(end)))) {
+		ret = encode_cb(data_cb, user_data);
+		if (ret) {
+			return ret;
+		}
 
-	if (sys_timepoint_expired(end)) {
-		return spool_store_no_time();
+		data_cb = NULL;
 	}
 
-	if (g_hio_cloud_config.spool_mode == HIO_CLOUD_SPOOL_MODE_ON_FAILURE) {
+	if (sys_timepoint_expired(end)) {
+		return spool_store_no_time(spool_cb, user_data);
+	}
+
+	if (!write_ahead) {
 		ret = send_transfer(end);
 		if (!ret) {
 			spool_drain(end);
 			return 0;
 		}
 
-		/* A failed transfer leaves the frame in m_transfer_buf */
-		if (spool_store_current(SPOOL_LOCK_TIMEOUT, false, &id)) {
+		/* A failed transfer leaves the frame in m_transfer_buf, the one
+		 * stored unless spool_cb encodes another */
+		if (encode_spool_variant(spool_cb, user_data) ||
+		    spool_store_current(SPOOL_LOCK_TIMEOUT, false, &id)) {
 			return ret;
 		}
 
@@ -1338,24 +1415,39 @@ static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb spool_cb, vo
 	}
 
 	/* write-ahead: the save waits for the spool lock at most SPOOL_LOCK_TIMEOUT
-	 * and at most until the deadline */
-	int save_ret = spool_store_current(spool_lock_timeout(end), true, &id);
+	 * and at most until the deadline. A variant that cannot be encoded is
+	 * not stored, as after a failed save (-ECANCELED). */
+	int save_ret = encode_spool_variant(spool_cb, user_data)
+			       ? -ECANCELED
+			       : spool_store_current(spool_lock_timeout(end), true, &id);
 
 	if (sys_timepoint_expired(end)) {
-		/* The spool lock stayed busy until the deadline */
+		/* The spool lock stayed busy until the deadline; m_transfer_buf
+		 * still holds the variant to store */
 		if (save_ret == -EBUSY) {
-			return spool_store_no_time();
+			return spool_store_no_time(NULL, NULL);
 		}
 
-		LOG_WRN("No time left for the transfer after the save");
+		return spool_wa_no_time(save_ret, id);
+	}
 
-		if (save_ret) {
-			return -ETIMEDOUT;
+	/* The message to send, after the stored variant of spool_cb */
+	if (data_cb) {
+		ret = encode_cb(data_cb, user_data);
+		if (ret) {
+			if (save_ret) {
+				return ret;
+			}
+
+			/* The stored message stays: what the application wanted stored */
+			spool_finish_transfer(id, ret);
+
+			return HIO_CLOUD_SEND_SPOOLED;
 		}
 
-		spool_finish_transfer(id, -ETIMEDOUT);
-
-		return HIO_CLOUD_SEND_SPOOLED;
+		if (sys_timepoint_expired(end)) {
+			return spool_wa_no_time(save_ret, id);
+		}
 	}
 
 	ret = send_transfer(end);
@@ -1403,7 +1495,7 @@ static int send_data_locked(const void *buf, size_t len, k_timepoint_t end, bool
 
 #if defined(CONFIG_HIO_CLOUD_SPOOL)
 	if (spool) {
-		return send_spooled(end, NULL, NULL);
+		return send_spooled(end, NULL, NULL, NULL);
 	}
 #else
 	ARG_UNUSED(spool);
@@ -1442,10 +1534,10 @@ int hio_cloud_send_data(const void *buf, size_t len, k_timeout_t timeout)
 	return send_data(buf, len, timeout, spool_active());
 }
 
-/* Body of hio_cloud_send_data_cb(); m_lock must be held. @p spool: through
- * the spool, see send_spooled(). */
-static int send_cb_locked(hio_cloud_data_encode_cb cb, void *user_data, k_timepoint_t end,
-			  bool spool)
+/* Body of hio_cloud_send_data_cb_spool_cb(); m_lock must be held. @p spool:
+ * through the spool, see send_spooled(); only then is @p spool_cb used. */
+static int send_cb_locked(hio_cloud_data_encode_cb data_cb, hio_cloud_data_encode_cb spool_cb,
+			  void *user_data, k_timepoint_t end, bool spool)
 {
 	int ret;
 
@@ -1457,22 +1549,17 @@ static int send_cb_locked(hio_cloud_data_encode_cb cb, void *user_data, k_timepo
 
 	LOG_INF("Request SEND started");
 
-	hio_buf_reset(&m_transfer_buf);
-
-	m_encoding = true;
-	ret = hio_cloud_msg_pack_data_cb(&m_transfer_buf, m_options->decoder_hash, cb, user_data);
-	m_encoding = false;
-
-	if (ret) {
-		LOG_ERR("Call `hio_cloud_msg_pack_data_cb` failed: %d", ret);
-		return ret;
-	}
-
 #if defined(CONFIG_HIO_CLOUD_SPOOL)
 	if (spool) {
-		return send_spooled(end, NULL, NULL);
+		return send_spooled(end, data_cb, spool_cb, user_data);
 	}
 #endif
+	ARG_UNUSED(spool_cb);
+
+	ret = encode_cb(data_cb, user_data);
+	if (ret) {
+		return ret;
+	}
 
 	/* A transfer with no time left would fail and count against the server
 	 * address in the transport failover */
@@ -1487,10 +1574,17 @@ static int send_cb_locked(hio_cloud_data_encode_cb cb, void *user_data, k_timepo
 
 int hio_cloud_send_data_cb(hio_cloud_data_encode_cb cb, void *user_data, k_timeout_t timeout)
 {
+	return hio_cloud_send_data_cb_spool_cb(cb, NULL, user_data, timeout);
+}
+
+int hio_cloud_send_data_cb_spool_cb(hio_cloud_data_encode_cb data_cb,
+				    hio_cloud_data_encode_cb spool_cb, void *user_data,
+				    k_timeout_t timeout)
+{
 	int ret;
 	bool spool = spool_active();
 
-	if (!cb || forever_refused(timeout, spool)) {
+	if (!data_cb || forever_refused(timeout, spool)) {
 		return -EINVAL;
 	}
 
@@ -1506,7 +1600,7 @@ int hio_cloud_send_data_cb(hio_cloud_data_encode_cb cb, void *user_data, k_timeo
 		return ret;
 	}
 
-	ret = send_cb_locked(cb, user_data, end, spool);
+	ret = send_cb_locked(data_cb, spool_cb, user_data, end, spool);
 
 	return send_finish(ret);
 }
