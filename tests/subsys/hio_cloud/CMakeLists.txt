@@ -61,6 +61,11 @@ if(NOT DEFINED TEST_SPOOL)
   set(TEST_SPOOL 0)
 endif()
 add_compile_definitions(TEST_SPOOL=${TEST_SPOOL})
+# With TEST_SPOOL: the real hio_spool library instead of the fake, see below
+if(NOT DEFINED TEST_SPOOL_LFS)
+  set(TEST_SPOOL_LFS 0)
+endif()
+add_compile_definitions(TEST_SPOOL_LFS=${TEST_SPOOL_LFS})
 if(TEST_SPOOL)
   # Default of the spool-mode item: on-failure instead of write-ahead
   if(NOT DEFINED TEST_SPOOL_ON_FAILURE)
@@ -93,19 +98,44 @@ if(TEST_SPOOL)
 	${HIO_CLOUD_DIR}/hio_cloud_config.c
 	${HIO_CLOUD_DIR}/hio_cloud_hash.c
 	${HIO_CLOUD_DIR}/hio_cloud_spool.c
+  )
+  if(TEST_SPOOL_LFS)
+    # The real hio_spool library over LittleFS on the flash simulator
+    # (extra_configs of the scenario) instead of the RAM fake; only the spool
+    # suite of src/test_spool_lfs.c. The suites above run with its size 0.
+    set(HIO_SPOOL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../subsys/hio_spool)
+    add_compile_definitions(
+	CONFIG_HIO_SPOOL_LOG_LEVEL=3
+	CONFIG_HIO_SPOOL_LITTLEFS_DIR="/lfs1/spool"
+	CONFIG_HIO_SPOOL_INIT_PRIORITY=1
+	CONFIG_HIO_CONFIG_INIT_PRIORITY=0
+	CONFIG_HIO_SPOOL_DEFAULT_SIZE=10
+	CONFIG_HIO_SPOOL_DEFAULT_ON_FULL_DROP_OLDEST=1
+    )
+    include_directories(${HIO_SPOOL_DIR})
+    target_sources(app PRIVATE
+	${HIO_SPOOL_DIR}/hio_spool.c
+	${HIO_SPOOL_DIR}/hio_spool_config.c
+	${HIO_SPOOL_DIR}/hio_spool_littlefs.c
+	src/test_spool_lfs.c
+    )
+  else()
+    target_sources(app PRIVATE
 	src/fake_spool.c
 	src/test_spool_cb.c
 	src/test_spool_drain.c
+	src/test_spool_export.c
 	src/test_spool_line.c
 	src/test_spool_send.c
 	src/test_spool_state.c
 	src/test_spool_store.c
-  )
-  # Counts the hash calls of the export line, see src/test_spool_line.c
-  target_link_options(app PUBLIC
+    )
+    # Counts the hash calls of the export line, see src/test_spool_line.c
+    target_link_options(app PUBLIC
 	-Wl,--wrap=hio_cloud_hash_begin
 	-Wl,--wrap=hio_cloud_hash_update
 	-Wl,--wrap=hio_cloud_hash_finish
 	-Wl,--wrap=hio_cloud_hash_abort
-  )
+    )
+  endif()
 endif()

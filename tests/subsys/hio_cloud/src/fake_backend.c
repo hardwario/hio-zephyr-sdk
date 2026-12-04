@@ -7,7 +7,9 @@
 /* Fake transport behind the hio_cloud backend seam and shared test helpers */
 
 #include "fake_backend.h"
-#if TEST_SPOOL
+#if TEST_SPOOL_LFS
+#include "hio_spool_config.h"
+#elif TEST_SPOOL
 #include "fake_spool.h"
 #endif
 
@@ -28,7 +30,12 @@
 #include <limits.h>
 #include <string.h>
 
+#if TEST_SPOOL_LFS
+/* A send from a helper saves to LittleFS */
+#define HELPER_STACK_SIZE 8192
+#else
 #define HELPER_STACK_SIZE 4096
+#endif
 
 struct fake g_fake;
 
@@ -67,7 +74,10 @@ void fake_before(void *fixture)
 	/* Deferred poll work of a previous test must not leak into this one */
 	settle();
 	fake_reset();
-#if TEST_SPOOL
+#if TEST_SPOOL_LFS
+	/* Size 0: the suites of the API without the spool check the runtime switch */
+	g_hio_spool_config.size = 0;
+#elif TEST_SPOOL
 	/* Size 0: the suites of the API without the spool check the runtime switch */
 	fake_spool_reset();
 #endif

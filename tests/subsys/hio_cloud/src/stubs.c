@@ -10,6 +10,7 @@
  * uploads are skipped (no decoder and encoder set, the config hash matches the
  * session). */
 
+#include "fake_backend.h"
 #include "hio_cloud_config.h"
 #include "hio_cloud_msg.h"
 #include "hio_cloud_process.h"
@@ -173,18 +174,35 @@ int hio_cloud_config_init(void)
 }
 #endif
 
+uint32_t g_stub_serial_number = STUB_SERIAL_NUMBER;
+const char *g_stub_claim_token = STUB_CLAIM_TOKEN;
+int g_stub_info_state;
+int g_stub_claim_token_ret;
+int64_t g_stub_rtc_ts;
+
+/* As subsys/hio_info/hio_info.c: the state of the PIB first, -EINVAL for the
+ * serial number 0 */
 int hio_info_get_serial_number_uint32(uint32_t *serial_number)
 {
-	*serial_number = 1;
+	*serial_number = g_stub_serial_number;
+
+	if (g_stub_info_state) {
+		return g_stub_info_state;
+	}
+
+	if (!g_stub_serial_number) {
+		return -EINVAL;
+	}
 
 	return 0;
 }
 
+/* As subsys/hio_info/hio_info.c: the token and the state of the PIB */
 int hio_info_get_claim_token(const char **claim_token)
 {
-	*claim_token = "00112233445566778899aabbccddeeff";
+	*claim_token = g_stub_claim_token;
 
-	return 0;
+	return g_stub_claim_token_ret ? g_stub_claim_token_ret : g_stub_info_state;
 }
 
 int hio_rtc_set_ts(int64_t ts)
@@ -194,7 +212,7 @@ int hio_rtc_set_ts(int64_t ts)
 
 int hio_rtc_get_ts(int64_t *ts)
 {
-	*ts = 0;
+	*ts = g_stub_rtc_ts;
 
 	return 0;
 }

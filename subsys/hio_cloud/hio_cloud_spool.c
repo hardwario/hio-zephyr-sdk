@@ -13,6 +13,7 @@
 
 /* HIO includes */
 #include <hio/hio_cloud.h>
+#include <hio/hio_info.h>
 #include <hio/hio_spool.h>
 
 /* Zephyr includes */
@@ -20,6 +21,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/__assert.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/util.h>
 
 /* Standard includes */
 #include <errno.h>
@@ -46,6 +48,9 @@ LOG_MODULE_REGISTER(hio_cloud_spool, CONFIG_HIO_CLOUD_LOG_LEVEL);
 #define STORED_AT_MIN   946684800LL
 /* Hex characters per call of the line callback */
 #define LINE_PIECE_LEN  64
+/* Test messages of hio_cloud_spool_fake(): count, CBOR length */
+#define FAKE_COUNT_MAX  100
+#define FAKE_CBOR_LEN   16
 
 static K_MUTEX_DEFINE(m_spool_lock);
 
@@ -340,4 +345,312 @@ int hio_cloud_spool_render(uint32_t sn, const uint8_t token[16], int64_t stored_
 	}
 
 	return render_hex_flush(&xctx);
+}
+
+/* One message of the export */
+struct export_ctx {
+	hio_spool_id id;
+	/* The line callback of the caller and the identifier it gets */
+	hio_cloud_spool_line_cb cb;
+	void *user_data;
+	hio_spool_id *id_out;
+	/* The library found the message empty (it delivered no data) */
+	bool empty;
+};
+
+/* A chunk callback of hio_cloud_spool_render(), noting that data came */
+struct export_chunk {
+	hio_spool_chunk_cb cb;
+	void *cb_data;
+	bool data;
+};
+
+static int export_chunk_cb(const void *data, size_t len, void *user_data)
+{
+	struct export_chunk *chunk = user_data;
+
+	chunk->data = true;
+
+	return chunk->cb(data, len, chunk->cb_data);
+}
+
+/* Source of hio_cloud_spool_render(): the stored message */
+static int export_src(void *ctx, hio_spool_chunk_cb cb, void *cb_data)
+{
+	struct export_ctx *x = ctx;
+	struct export_chunk chunk = {.cb = cb, .cb_data = cb_data};
+	int ret = hio_spool_load_cb(x->id, export_chunk_cb, &chunk);
+
+	/* After data, -ENODATA is an error of a callback */
+	if (ret == -ENODATA && !chunk.data) {
+		x->empty = true;
+	}
+
+	return ret;
+}
+
+static int export_line_cb(const char *hex, void *user_data)
+{
+	struct export_ctx *x = user_data;
+
+	/* Before the first piece, so that the caller can print it with the line */
+	*x->id_out = x->id;
+
+	return x->cb(hex, x->user_data);
+}
+
+/* Writes out the export line of the stored message x->id; the spool lock must
+ * be held. The claim token stays on the stack of this call. */
+static int export_line(struct export_ctx *x)
+{
+	uint8_t token[LINE_TOKEN_LEN];
+	const char *token_str;
+	int64_t stored_at;
+	uint32_t sn;
+	int ret;
+
+	ret = hio_spool_get_stored_at(x->id, &stored_at);
+	if (ret) {
+		LOG_ERR("Call `hio_spool_get_stored_at` of message %llu failed: %d",
+			(unsigned long long)x->id, ret);
+		return ret;
+	}
+
+	/* An error also for the serial number 0, or with the PIB not loaded */
+	ret = hio_info_get_serial_number_uint32(&sn);
+	if (ret || !sn) {
+		LOG_WRN("Serial number not available: %d", ret);
+		return -ENODEV;
+	}
+
+	/* "(unset)" by default */
+	ret = hio_info_get_claim_token(&token_str);
+	if (ret || strlen(token_str) != 2 * sizeof(token) ||
+	    hex2bin(token_str, 2 * sizeof(token), token, sizeof(token)) != sizeof(token)) {
+		LOG_WRN("Claim token not available: %d", ret);
+		return -EACCES;
+	}
+
+	return hio_cloud_spool_render(sn, token, stored_at, export_src, x, export_line_cb, x);
+}
+
+/* Writes out the line of the oldest message newer than @p after (NULL: the
+ * oldest one) and, with @p pop, deletes it; the spool lock must be held. The
+ * walk goes on only to newer messages, so each one is visited at most once.
+ * @p id is set only when a message is the result or the cause of an error. */
+static int export_locked(const hio_spool_id *after, bool pop, hio_spool_id *id,
+			 hio_cloud_spool_line_cb cb, void *user_data)
+{
+	struct export_ctx x = {.cb = cb, .user_data = user_data, .id_out = id};
+	hio_spool_id other;
+	int ret;
+
+	ret = after ? hio_spool_read_after(*after, &x.id) : hio_spool_peek(&x.id);
+
+	for (; !ret; ret = hio_spool_read_after(x.id, &x.id)) {
+		if (hio_cloud_spool_get_inflight(&other) && other == x.id) {
+			if (pop) {
+				LOG_WRN("Message %llu in flight", (unsigned long long)x.id);
+				*id = x.id;
+				return -EBUSY;
+			}
+
+			continue;
+		}
+
+		if (hio_cloud_spool_get_sent(&other) && other == x.id) {
+			if (!pop) {
+				continue;
+			}
+
+			/* It reached the cloud: the delete its send could not do */
+			ret = hio_spool_delete(x.id);
+			if (ret && ret != -ENOENT) {
+				LOG_ERR("Call `hio_spool_delete` of sent message %llu failed: %d",
+					(unsigned long long)x.id, ret);
+				*id = x.id;
+				return -EBUSY;
+			}
+
+			hio_cloud_spool_set_sent(NULL);
+			continue;
+		}
+
+		x.empty = false;
+		ret = export_line(&x);
+
+		/* An empty message can be neither sent nor exported, see the drain */
+		if (x.empty) {
+			LOG_WRN("Deleting empty message %llu", (unsigned long long)x.id);
+
+			ret = hio_spool_delete(x.id);
+			if (ret && ret != -ENOENT) {
+				LOG_ERR("Call `hio_spool_delete` of message %llu failed: %d",
+					(unsigned long long)x.id, ret);
+
+				if (pop) {
+					*id = x.id;
+					return ret;
+				}
+			}
+
+			continue;
+		}
+
+		/* Also for every error: the caller can skip or delete it */
+		*id = x.id;
+
+		if (ret || !pop) {
+			return ret;
+		}
+
+		/* After the whole line; -ENOENT: deleted already */
+		ret = hio_spool_delete(x.id);
+		if (ret && ret != -ENOENT) {
+			LOG_ERR("Call `hio_spool_delete` of message %llu failed: %d",
+				(unsigned long long)x.id, ret);
+			return ret;
+		}
+
+		return 0;
+	}
+
+	if (ret != -ENOENT) {
+		LOG_ERR("Walk of the spool failed: %d", ret);
+	}
+
+	return ret;
+}
+
+int hio_cloud_spool_read(const hio_spool_id *after, hio_spool_id *id, hio_cloud_spool_line_cb cb,
+			 void *user_data, k_timeout_t timeout)
+{
+	int ret;
+
+	if (!id || !cb) {
+		return -EINVAL;
+	}
+
+	ret = hio_cloud_spool_lock(timeout);
+	if (ret) {
+		return ret;
+	}
+
+	ret = export_locked(after, false, id, cb, user_data);
+
+	hio_cloud_spool_unlock();
+
+	return ret;
+}
+
+int hio_cloud_spool_pop(hio_spool_id *id, hio_cloud_spool_line_cb cb, void *user_data,
+			k_timeout_t timeout)
+{
+	int ret;
+
+	if (!id || !cb) {
+		return -EINVAL;
+	}
+
+	ret = hio_cloud_spool_lock(timeout);
+	if (ret) {
+		return ret;
+	}
+
+	ret = export_locked(NULL, true, id, cb, user_data);
+
+	hio_cloud_spool_unlock();
+
+	return ret;
+}
+
+int hio_cloud_spool_delete(hio_spool_id id, k_timeout_t timeout)
+{
+	hio_spool_id other;
+	int ret;
+
+	ret = hio_cloud_spool_lock(timeout);
+	if (ret) {
+		return ret;
+	}
+
+	if (hio_cloud_spool_get_inflight(&other) && other == id) {
+		LOG_WRN("Message %llu in flight", (unsigned long long)id);
+		ret = -EBUSY;
+	} else {
+		bool sent = hio_cloud_spool_get_sent(&other) && other == id;
+
+		ret = hio_spool_delete(id);
+
+		if (ret && ret != -ENOENT) {
+			LOG_ERR("Call `hio_spool_delete` of message %llu failed: %d",
+				(unsigned long long)id, ret);
+		} else if (sent) {
+			/* It reached the cloud: deleted, but reported gone, so that
+			 * its line is not uploaded */
+			hio_cloud_spool_set_sent(NULL);
+			ret = -ENOENT;
+		}
+	}
+
+	hio_cloud_spool_unlock();
+
+	return ret;
+}
+
+int hio_cloud_spool_clear(k_timeout_t timeout)
+{
+	hio_spool_id inflight;
+	int ret;
+
+	ret = hio_cloud_spool_lock(timeout);
+	if (ret) {
+		return ret;
+	}
+
+	/* Without the message in flight, its failed send would report it stored */
+	ret = hio_spool_clear_keep(hio_cloud_spool_get_inflight(&inflight) ? &inflight : NULL);
+	if (ret) {
+		LOG_ERR("Call `hio_spool_clear_keep` failed: %d", ret);
+	} else {
+		hio_cloud_spool_set_sent(NULL);
+	}
+
+	hio_cloud_spool_unlock();
+
+	return ret;
+}
+
+int hio_cloud_spool_fake(int count, k_timeout_t timeout)
+{
+	uint8_t frame[FRAME_HDR_LEN + FAKE_CBOR_LEN] = {UL_UPLOAD_DATA};
+	hio_spool_id id;
+	int ret;
+
+	if (count < 1 || count > FAKE_COUNT_MAX) {
+		return -EINVAL;
+	}
+
+	for (int i = 0; i < count; i++) {
+		memset(&frame[FRAME_HDR_LEN], i, FAKE_CBOR_LEN);
+
+		/* For each message, so that the sends and the export get it between */
+		ret = hio_cloud_spool_lock(timeout);
+		if (ret) {
+			return ret;
+		}
+
+		ret = hio_spool_save(frame, sizeof(frame), &id);
+
+		hio_cloud_spool_unlock();
+
+		if (ret) {
+			LOG_ERR("Call `hio_spool_save` failed: %d", ret);
+			return ret;
+		}
+
+		LOG_DBG("Stored test message %llu", (unsigned long long)id);
+	}
+
+	return 0;
 }

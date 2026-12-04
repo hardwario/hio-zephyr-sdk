@@ -65,3 +65,20 @@ tests:
       - native_sim
     integration_platforms:
       - native_sim
+  # The spool of the cloud over the real hio_spool library on LittleFS on the
+  # flash simulator (src/test_spool_lfs.c)
+  hio_cloud.send.spool_lfs:
+    tags: hio hio_cloud
+    extra_args:
+      - TEST_SPOOL=1
+      - TEST_SPOOL_LFS=1
+    extra_configs:
+      - CONFIG_FLASH=y
+      - CONFIG_FLASH_MAP=y
+      - CONFIG_FLASH_SIMULATOR=y
+      - CONFIG_FILE_SYSTEM=y
+      - CONFIG_FILE_SYSTEM_LITTLEFS=y
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim

@@ -100,6 +100,30 @@ bool mock_fw_update_id_stored(void);
 /* For the init work, which pauses 10 s between the failed attempts of a step (TEST_FW 2) */
 #define TEST_INIT_TIMEOUT K_SECONDS(60)
 
+/* ---- Stubs of hio_info and hio_rtc (src/stubs.c) ---- */
+
+/* Values at the init, which needs a claim token */
+#define STUB_SERIAL_NUMBER 1
+#define STUB_CLAIM_TOKEN   "00112233445566778899aabbccddeeff"
+
+/* Returned by hio_info_get_serial_number_uint32() (-EINVAL for 0, as the real
+ * one) and hio_info_get_claim_token(); a test changing them restores them */
+extern uint32_t g_stub_serial_number;
+extern const char *g_stub_claim_token;
+/* The state of the PIB, returned by both getters as by the real ones (e.g.
+ * -EAGAIN before it is loaded), 0 when loaded */
+extern int g_stub_info_state;
+/* Returned by hio_info_get_claim_token() instead of the state when set */
+extern int g_stub_claim_token_ret;
+/* Returned by hio_rtc_get_ts(), 0 (not set) unless a test sets it */
+extern int64_t g_stub_rtc_ts;
+
+#if TEST_SPOOL_LFS
+/* Erases the flash partition of the spool and mounts LittleFS on it, before
+ * hio_cloud_init() (src/test_spool_lfs.c) */
+int spool_lfs_mount(void);
+#endif
+
 /* Clears the records and the configuration */
 void fake_reset(void);
 

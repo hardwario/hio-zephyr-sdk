@@ -45,8 +45,9 @@ void hio_cloud_spool_set_inflight(const hio_spool_id *id);
 bool hio_cloud_spool_get_inflight(hio_spool_id *id);
 
 /* The message sent but not deleted (its delete failed after the transfer
- * succeeded): the next drain only retries its delete and the export treats it
- * as in flight. NULL clears. The spool lock must be held. */
+ * succeeded): the next drain only retries its delete; the export never writes
+ * it out (read skips it, pop and delete delete it). NULL clears. The spool
+ * lock must be held. */
 void hio_cloud_spool_set_sent(const hio_spool_id *id);
 
 /* Whether a message is sent and not deleted; its identifier into @p id (may be
@@ -84,6 +85,24 @@ typedef int (*hio_cloud_spool_src)(void *ctx, hio_spool_chunk_cb cb, void *cb_da
 int hio_cloud_spool_render(uint32_t sn, const uint8_t token[16], int64_t stored_at,
 			   hio_cloud_spool_src src, void *src_ctx, hio_cloud_spool_line_cb cb,
 			   void *user_data);
+
+/* Stores @p count (1 to 100) test messages, each a data message with the
+ * decoder hash 0 and 16 bytes of its index (0 to count - 1) as the CBOR.
+ * Takes the spool lock for each message, waiting at most @p timeout each
+ * time, so that the sends and the export get it in between. With the spool
+ * full and `on-full` drop-oldest, a save can drop the message in flight.
+ *
+ * The test messages are data messages like any other: a drain sends them to
+ * the cloud.
+ *
+ * @retval 0       All stored.
+ * @retval -EINVAL @p count is out of range.
+ * @retval -EAGAIN The spool lock was not acquired within @p timeout, or the
+ *                 RTC is not set (hio_spool_save()); the messages before are
+ *                 stored.
+ * @retval <0      The error of hio_spool_save(); the messages before are
+ *                 stored. */
+int hio_cloud_spool_fake(int count, k_timeout_t timeout);
 
 #ifdef __cplusplus
 }

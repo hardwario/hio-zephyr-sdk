@@ -5,7 +5,7 @@
  */
 
 #include "fake_backend.h"
-#if TEST_SPOOL
+#if TEST_SPOOL && !TEST_SPOOL_LFS
 #include "fake_spool.h"
 #endif
 
@@ -40,6 +40,14 @@ void test_main(void)
 	/* Before the init, which confirms a firmware update */
 	mock_fw_setup();
 
+#if TEST_SPOOL_LFS
+	/* The init work preloads the spool (size 10) from the file system */
+	int ret = spool_lfs_mount();
+
+	if (!ret) {
+		ret = hio_cloud_init(&m_options);
+	}
+#else
 #if TEST_SPOOL
 	/* The init work preloads an active spool; its error must not stop the init */
 	fake_spool_reset();
@@ -48,6 +56,7 @@ void test_main(void)
 #endif
 
 	int ret = hio_cloud_init(&m_options);
+#endif
 
 	if (!ret) {
 		ret = hio_cloud_wait_initialized(TEST_INIT_TIMEOUT);
@@ -57,7 +66,7 @@ void test_main(void)
 		printk("hio_cloud init failed: %d\n", ret);
 	}
 
-#if TEST_SPOOL
+#if TEST_SPOOL && !TEST_SPOOL_LFS
 	g_fake_spool_preload_at_init = g_fake_spool.calls[FAKE_SPOOL_PRELOAD];
 #endif
 

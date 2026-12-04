@@ -3,6 +3,9 @@
 
 /* HIO includes */
 #include <hio/hio_lte.h>
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+#include <hio/hio_spool.h>
+#endif
 
 /* Zephyr includes */
 #include <zephyr/kernel.h>
@@ -83,8 +86,9 @@ extern "C" {
  *   delete stays stored.
  *
  * An export of the spool reads a message, deletes it and uploads it only
- * when the delete succeeded: a message being sent at that moment cannot be
- * deleted, and so it is not uploaded twice.
+ * when the delete succeeded: the delete of a message being sent at that
+ * moment fails (-EBUSY), the one of a message sent already reports it gone
+ * (-ENOENT), and so it is not uploaded twice.
  */
 
 struct hio_cloud_options {
@@ -591,11 +595,66 @@ int hio_cloud_cbor_put_raw(zcbor_state_t *zs, const void *cbor, size_t len);
 void hio_cloud_cbor_put_key_ts(zcbor_state_t *zs, uint32_t key, int64_t ts);
 
 #if defined(CONFIG_HIO_CLOUD_SPOOL)
+/*
+ * Export of the spool (CONFIG_HIO_CLOUD_SPOOL)
+ *
+ * The functions below read the stored messages as export lines and delete
+ * them, for an upload by another way than the cloud (e.g. a gateway reading
+ * the AT$SPOOL command). With CONFIG_HIO_CLOUD_SPOOL, the spool is modified
+ * only through them and the send functions, never with hio_spool_* directly.
+ *
+ * Export line, version 0x01, as lowercase hex: version (1 B), serial number
+ * (u32 BE), stored_at (u64 BE, UTC time of the save [s]), decoder hash (8 B),
+ * CBOR (1 to 16375 B), tag (8 B). The tag is SHA-256 over "hio-spool", the
+ * claim token (16 raw bytes) and the bytes of the line before the tag, folded
+ * to 8 bytes by XOR (out[i] = d[i] ^ d[i + 8] ^ d[i + 16] ^ d[i + 24]).
+ *
+ * Each function waits at most @p timeout for the spool lock, which the cloud
+ * holds only for its spool operations, never across a transfer, and does not
+ * take the cloud lock: an export works while a send waits for its transfer,
+ * during a poll and before the init. The serial number and the claim token
+ * are read at each call (hio_info).
+ *
+ * The spool calls run in the calling thread: hio_cloud_spool_read() and
+ * hio_cloud_spool_pop() read the message with hio_spool_load_cb(), which needs
+ * about the stack of hio_spool_load() (see hio_spool.h), plus a few hundred
+ * bytes for the line (its hash and hex buffer) and the frame of the line
+ * callback; hio_cloud_spool_delete() and hio_cloud_spool_clear() need the
+ * stack of hio_spool_delete() and hio_spool_clear().
+ *
+ * The message being sent (in flight) is skipped by hio_cloud_spool_read() and
+ * hio_cloud_spool_clear(); hio_cloud_spool_pop() and hio_cloud_spool_delete()
+ * refuse it with -EBUSY. A message sent but not deleted (see the Spool block
+ * above) reached the cloud already: hio_cloud_spool_read() skips it,
+ * hio_cloud_spool_pop() deletes it and goes on with the next one,
+ * hio_cloud_spool_delete() deletes it and returns -ENOENT, and
+ * hio_cloud_spool_clear() deletes it. A message stays marked in flight when
+ * the delete after its transfer did not get the spool lock within 30 s (see
+ * the Spool block above); until the next send clears the mark, pop and delete
+ * refuse it with -EBUSY and clear keeps it. A save of test messages with
+ * `on-full` drop-oldest (the `fake` command of the shell and of AT$SPOOL) can
+ * drop the message in flight (accepted): its send takes it as deleted, and
+ * when the send fails, the message is lost although the send reports it
+ * stored.
+ *
+ * The integrator reads a line with hio_cloud_spool_read(), deletes its
+ * message with hio_cloud_spool_delete() and uploads the line only when the
+ * delete returned 0: -EBUSY means the cloud is sending the message, -ENOENT
+ * that the cloud has it already or that it is gone. hio_cloud_spool_pop()
+ * reads and deletes in one call: a line lost after it returned is lost for
+ * good.
+ */
+
 /**
  * @brief Callback receiving one piece of the export line of a stored message.
  *
  * The pieces of one line, concatenated in the order of the calls, are the
- * line. The callback must not block indefinitely: the spool waits for it.
+ * line. The callback runs with the spool lock and the mutex of the hio_spool
+ * library held, which stay held for the whole line (up to about 32 800 hex
+ * characters): the whole line must go out well within 30 s, the longest wait
+ * of a send for the spool lock (a send that waits longer goes without the
+ * spool, or leaves a sent message stored). The callback must not call any
+ * hio_cloud_send function, nor any hio_spool or hio_cloud_spool function.
  *
  * @param hex       NUL-terminated lowercase hex, 1 to 64 characters.
  * @param user_data User data passed by the caller of the export function.
@@ -606,6 +665,100 @@ void hio_cloud_cbor_put_key_ts(zcbor_state_t *zs, uint32_t key, int64_t ts);
  * @retval positive Not allowed; treated as -EINVAL.
  */
 typedef int (*hio_cloud_spool_line_cb)(const char *hex, void *user_data);
+
+/**
+ * @brief Write out the export line of the oldest stored message newer than
+ *        @p after.
+ *
+ * Skips the message in flight and the one sent but not deleted. Deletes an
+ * empty message on the way (one the spool cannot export or send) and goes on
+ * with the next one; a message whose delete fails is skipped. The message
+ * stays stored.
+ *
+ * @param after     Bound (it need not name a stored message), NULL for the
+ *                  oldest message.
+ * @param id        Identifier of the message: set before the first call of
+ *                  @p cb and on every error after the message was picked
+ *                  (-EBADMSG, -EFBIG, -ERANGE, but also a storage error or
+ *                  -ENODEV), so that a message that cannot be exported can be
+ *                  skipped (as @p after) or deleted by it; untouched when no
+ *                  message was picked (-ENOENT, -EAGAIN of the lock, an error
+ *                  of the walk of the spool, a NULL argument).
+ * @param cb        Callback receiving the line.
+ * @param user_data User data of @p cb.
+ * @param timeout   Longest wait for the spool lock.
+ *
+ * @retval 0        The whole line went to @p cb.
+ * @retval -EINVAL  @p id or @p cb is NULL.
+ * @retval -EAGAIN  The spool lock was not acquired within @p timeout.
+ * @retval -ENOENT  No message newer than @p after (but the skipped ones).
+ * @retval -ENODEV  The serial number is not available (0, or the PIB not
+ *                  loaded); nothing went to @p cb.
+ * @retval -EACCES  The claim token is not available (not 32 hex characters,
+ *                  or the PIB not loaded); nothing went to @p cb.
+ * @retval -EBADMSG The message is not a data message, or has no CBOR; nothing
+ *                  went to @p cb.
+ * @retval -EFBIG   The CBOR of the message is longer than 16375 bytes;
+ *                  nothing went to @p cb.
+ * @retval -ERANGE  The message was stored before 2000-01-01 (the RTC was not
+ *                  set); nothing went to @p cb.
+ * @retval <0       The error of @p cb (the line is incomplete), or another
+ *                  error of the spool.
+ */
+int hio_cloud_spool_read(const hio_spool_id *after, hio_spool_id *id, hio_cloud_spool_line_cb cb,
+			 void *user_data, k_timeout_t timeout);
+
+/**
+ * @brief Write out the export line of the oldest stored message and delete
+ *        it.
+ *
+ * The message is deleted only after every call of @p cb returned 0. When the
+ * oldest message is sent but not deleted, its delete is retried first and the
+ * next message follows. Deletes an empty message on the way and goes on with
+ * the next one.
+ *
+ * @param id        Identifier of the message: as with hio_cloud_spool_read(),
+ *                  and also on -EBUSY and on an error of a delete.
+ * @param cb        Callback receiving the line.
+ * @param user_data User data of @p cb.
+ * @param timeout   Longest wait for the spool lock.
+ *
+ * @retval 0       The whole line went to @p cb, and the message is deleted.
+ * @retval -EBUSY  The oldest message is in flight, or it is sent and its
+ *                 delete failed again; it stays stored.
+ * @retval <0      As with hio_cloud_spool_read() (the message stays stored),
+ *                 or the error of the delete of the message after its line, or
+ *                 of an empty message.
+ */
+int hio_cloud_spool_pop(hio_spool_id *id, hio_cloud_spool_line_cb cb, void *user_data,
+			k_timeout_t timeout);
+
+/**
+ * @brief Delete the stored message @p id.
+ *
+ * @param id      Identifier of the message.
+ * @param timeout Longest wait for the spool lock.
+ *
+ * @retval 0       Deleted.
+ * @retval -EBUSY  The message is in flight; it stays stored.
+ * @retval -EAGAIN The spool lock was not acquired within @p timeout.
+ * @retval -ENOENT No message @p id, or it was sent but not deleted: it is
+ *                 deleted now, and its line must not be uploaded, as the
+ *                 cloud has it.
+ * @retval <0      Other error of the spool.
+ */
+int hio_cloud_spool_delete(hio_spool_id id, k_timeout_t timeout);
+
+/**
+ * @brief Delete all stored messages but the one in flight.
+ *
+ * @param timeout Longest wait for the spool lock.
+ *
+ * @retval 0       Deleted (a message in flight stays).
+ * @retval -EAGAIN The spool lock was not acquired within @p timeout.
+ * @retval <0      Other error of the spool.
+ */
+int hio_cloud_spool_clear(k_timeout_t timeout);
 #endif
 
 #ifdef __cplusplus

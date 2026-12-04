@@ -28,6 +28,9 @@ extern "C" {
  * except hio_spool_get_size() is serialized by the library mutex. The maximum
  * number of stored messages is the `size` item of the `spool` config module.
  *
+ * With CONFIG_HIO_CLOUD_SPOOL, modify the spool only through hio_cloud_spool_*
+ * (see hio_cloud.h): the cloud keeps the state of the messages it sends.
+ *
  * The spool directory belongs to the library: it keeps the number of stored
  * messages and the oldest one in RAM, so a change made behind its back (e.g.
  * with the file system shell) shows only after a call fails on it - e.g.
