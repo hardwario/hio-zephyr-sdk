@@ -70,25 +70,43 @@ extern "C" {
  * without the spool, as when its save fails.
  *
  * The spool refuses messages while the RTC is not set (before 2020-01-01), so
- * the RTC must be set for anything to be stored.
+ * the RTC must be set for anything to be stored. A stored message keeps the
+ * time of its save, which goes to its export line: a device that measures
+ * without a signal before its first session must get the time from the
+ * application.
+ *
+ * A stored message keeps the hash of the decoder it was encoded with and goes
+ * out (sent or exported) with it, also after a firmware update. The cloud
+ * keeps the older decoders of a device, but not one it never got: a message
+ * stored by firmware whose decoder never reached the cloud (e.g. flashed over
+ * USB or SWD, and no session before the next update) cannot be decoded there
+ * (accepted).
  *
  * A message can reach the cloud twice (accepted):
- * - write-ahead: a reset or power loss between the transfer of a message and
- *   its delete leaves it stored; it goes out again later or with an export.
- * - A reset between the transfer of a stored message sent by a later send
- *   and its delete, the same.
- * - A lost response: the cloud takes a message when its last fragment
- *   arrives, before it answers. A send without the answer in time fails:
- *   write-ahead keeps the message stored, on-failure stores it, and it goes
- *   out again.
- * - The delete after a transfer waits at most 30 s for the spool lock (held,
- *   e.g., by an export writing a line out); a sent message it could not
- *   delete stays stored.
+ * 1. write-ahead, the message of the send: a reset or power loss between its
+ *    successful transfer and its delete leaves it stored; after the restart a
+ *    drain sends it again, or an export writes it out.
+ * 2. A drain (both modes): a reset or power loss between the successful
+ *    transfer of a stored message and its delete, the same.
+ * 3. A lost response (both modes, the message of the send and a drain): the
+ *    cloud takes a message when its last fragment arrives, before it answers.
+ *    When the answer does not come in time, the send fails: write-ahead and
+ *    the drain keep the message stored, on-failure stores it
+ *    (HIO_CLOUD_SEND_SPOOLED). The next attempt has a new sequence number, so
+ *    the cloud takes the message again, and so does an export of it.
+ * The same as 1. and 2. when the delete after a transfer does not get the
+ * spool lock within 30 s (held, e.g., by an export writing a line out): the
+ * sent message stays stored.
  *
- * An export of the spool reads a message, deletes it and uploads it only
- * when the delete succeeded: the delete of a message being sent at that
- * moment fails (-EBUSY), the one of a message sent already reports it gone
- * (-ENOENT), and so it is not uploaded twice.
+ * Export (AT$SPOOL, the `cloud spool` shell commands or the functions of the
+ * export below): the integrator reads a line (AT$SPOOL="read"), deletes its
+ * message (AT$SPOOL="delete",<id>) and uploads the line only when the delete
+ * succeeded. The delete of a message being sent at that moment fails with
+ * -EBUSY, the one of a message the cloud has already with -ENOENT, and the
+ * line of neither is uploaded; the windows above remain (e.g. after the lost
+ * response of 3., the line of the message stored goes to the cloud too). The
+ * cloud deduplicates repeated uploads of the same line, but not a line and a
+ * message the device sent.
  */
 
 struct hio_cloud_options {
@@ -637,12 +655,12 @@ void hio_cloud_cbor_put_key_ts(zcbor_state_t *zs, uint32_t key, int64_t ts);
  * when the send fails, the message is lost although the send reports it
  * stored.
  *
- * The integrator reads a line with hio_cloud_spool_read(), deletes its
- * message with hio_cloud_spool_delete() and uploads the line only when the
- * delete returned 0: -EBUSY means the cloud is sending the message, -ENOENT
- * that the cloud has it already or that it is gone. hio_cloud_spool_pop()
- * reads and deletes in one call: a line lost after it returned is lost for
- * good.
+ * The integrator (see the Spool block above) reads a line with
+ * hio_cloud_spool_read(), deletes its message with hio_cloud_spool_delete()
+ * and uploads the line only when the delete returned 0: -EBUSY means the
+ * cloud is sending the message, -ENOENT that the cloud has it already or that
+ * it is gone. hio_cloud_spool_pop() reads and deletes in one call: a line lost
+ * after it returned is lost for good.
  */
 
 /**

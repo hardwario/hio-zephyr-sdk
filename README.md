@@ -32,6 +32,129 @@ include(${ZEPHYR_HIO_ZEPHYR_SDK_MODULE_DIR}/cmake/app_codec.cmake)
 Pass `CODEC_CLOUD_OPTIONS_STATIC(opts)` from `app_codec.h` to `hio_cloud_init()`;
 see [`samples/lte_cloud`](samples/lte_cloud).
 
+## Message spool
+
+With `CONFIG_HIO_CLOUD_SPOOL=y`, data messages that `hio_cloud` cannot send
+are stored in flash (`hio_spool`, one LittleFS file per message) and sent
+later, or exported as signed hex lines that an integrator uploads to the
+cloud. Without it, or with the `spool size` config item 0, `hio_cloud` works
+as before. The full contract is in the "Spool" and "Export of the spool"
+blocks of [`hio_cloud.h`](include/hio/hio_cloud.h).
+
+### Configuration
+
+| Kconfig | Default | |
+|---|---|---|
+| `CONFIG_HIO_CLOUD_SPOOL` | `n` | Enables the spool (selects `HIO_SPOOL`; needs `HIO_CONFIG`, `HIO_RTC` and `FILE_SYSTEM_LITTLEFS`, the application mounts the file system). |
+| `CONFIG_HIO_SPOOL_LITTLEFS_DIR` | `"/lfs1/spool"` | Spool directory. |
+| `CONFIG_HIO_SPOOL_DEFAULT_SIZE` | `10` | Default of `spool size`. |
+| `CONFIG_HIO_SPOOL_DEFAULT_ON_FULL_DROP_OLDEST` / `_DROP_NEW` | drop-oldest | Default of `spool on-full`. |
+| `CONFIG_HIO_CLOUD_SPOOL_DEFAULT_MODE_WRITE_AHEAD` / `_ON_FAILURE` | write-ahead | Default of `cloud spool-mode`. |
+| `CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT` | `300` | Default of `cloud spool-send-timeout` [s]. |
+| `CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX` | `60` | Longest drain of the spool after a send [s]. |
+
+| Config item | Values | |
+|---|---|---|
+| `spool size` | 0 to 100 | Maximum number of stored messages; 0 disables the spool. |
+| `spool on-full` | `drop-oldest`, `drop-new` | What a save does with the spool full. |
+| `cloud spool-mode` | `write-ahead`, `on-failure` | Store every message before its send and delete it once sent, or store it only after its send failed. Write-ahead costs a write and a delete per send, and with the spool full and `drop-oldest` it drops the oldest message also when the send succeeds. |
+| `cloud spool-send-timeout` | 10 to 86400 | Timeout of `hio_cloud_send()` [s] while the spool is active. |
+
+Sends: `hio_cloud_send_data*()` return `0` (sent), `HIO_CLOUD_SEND_SPOOLED`
+(`1`, not sent but stored; still non-zero for a `ret != 0` test) or a negative
+error (neither sent nor stored). While the spool is active, `K_FOREVER` is
+refused with `-EINVAL` (a send without a signal would never return, so nothing
+would be stored), and `hio_cloud_send()` uses `cloud spool-send-timeout`
+instead. After a send whose message went out, the stored messages go out
+too, oldest first, within the rest of its timeout and at most
+`CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX`. The spool stores nothing while the RTC is
+not set (before 2020-01-01).
+
+Stack: the spool calls run in the calling thread. `hio_spool_save()` needs
+about 3.6 KiB and `hio_spool_load()` about 3.1 KiB (see
+[`hio_spool.h`](include/hio/hio_spool.h)), so every thread that sends data
+needs that on top of its own frames. `AT$SPOOL` runs in the ATCI thread and
+`cloud spool` in the thread of the shell backend: with the spool enabled, the
+build fails unless `CONFIG_HIO_ATCI_STACK_SIZE` (with `HIO_CLOUD_ATCI`) and
+`CONFIG_SHELL_STACK_SIZE` (with the UART or RTT shell backend) are at least
+4096.
+
+### Export: `AT$SPOOL` and `cloud spool`
+
+| Command | Response | |
+|---|---|---|
+| `AT$SPOOL?` | `$SPOOL: <count>,<size>` | Number of stored messages and `spool size`. |
+| `AT$SPOOL="read"` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message (but the one being sent); the message stays stored. |
+| `AT$SPOOL="read",<id>` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message newer than `<id>`. |
+| `AT$SPOOL="pop"` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message, deleted once written out. |
+| `AT$SPOOL="delete",<id>` | | Deletes the message. |
+| `AT$SPOOL="clear"` | | Deletes all messages but the one being sent. |
+| `AT$SPOOL="fake"[,<count>]` | | Stores `<count>` test messages (1 to 100, default 1); a drain sends them like any other. |
+| `AT$SPOOL=?` | `$SPOOL: ("read","pop","delete","clear","fake")` | |
+
+`<id>` is decimal. With the spool empty, or nothing newer than `<id>`, the
+response is only `OK`. Only a line followed by `OK` is whole. An error is
+`ERROR: "<errno>"` with the negative errno in decimal (e.g. `ERROR: "-16"`
+for `-EBUSY`). When the error concerns a message (it cannot be exported,
+e.g. `-EBADMSG`, `-EFBIG` or `-ERANGE` for one stored before 2000-01-01, or
+`-EBUSY` for `pop` of the message being sent), `$SPOOL: <id>,""` comes
+before it, so that the message can be skipped (`"read",<id>`) or deleted; a
+line cut short by an error is closed with `"` before the `ERROR`. The
+commands wait at most 30 s for the spool lock (`ERROR: "-11"` after it).
+
+| Shell command | Output | |
+|---|---|---|
+| `cloud spool count` | `count: <count>`, `size: <size>` | As `AT$SPOOL?`. |
+| `cloud spool read [<id>]` | `<id> <hex>` | As `AT$SPOOL="read"[,<id>]`. |
+| `cloud spool pop` | `<id> <hex>` | As `AT$SPOOL="pop"`. |
+| `cloud spool delete <id>` | | As `AT$SPOOL="delete",<id>`. |
+| `cloud spool clear` | | As `AT$SPOOL="clear"`. |
+| `cloud spool fake [<count>]` | | As `AT$SPOOL="fake"[,<count>]`. |
+
+On the dummy shell backend (`AT$SHELL`, the shell of the cloud) only
+`cloud spool count` runs; the others fail with `-ENOTSUP` (the dummy backend
+runs a command in the thread of its caller, whose stack is not sized for the
+spool calls).
+
+Line (version `0x01`), lowercase hex: version (1 B), serial number (u32 BE),
+`stored_at` (u64 BE, UTC time of the save [s]), decoder hash (8 B), CBOR (1 to
+16375 B), tag (8 B). The tag is SHA-256 over `"hio-spool"` (9 B), the claim
+token (16 raw bytes) and the bytes of the line before the tag, folded to
+8 bytes by XOR (`out[i] = d[i] ^ d[i + 8] ^ d[i + 16] ^ d[i + 24]`). Test
+vector: token `98a8856ba6534bd5212176b22f3acbb3`, serial number 2159017985,
+`stored_at` 1763461760, hash `0102030405060708`, CBOR `a10102` →
+`0180b0000100000000691c4a800102030405060708a101025c2d4ffbec07c65d`. The
+cloud takes a line with `POST /v2/spaces/{space_id}/messages`,
+`{"type":"up.data.spool","raw":"<hex>"}` (HARDWARIO Cloud core,
+`docs/plans/uplink-import-p3.md` §13).
+
+Integrator procedure: read a line (`AT$SPOOL="read"`), delete its message
+(`AT$SPOOL="delete",<id>`) and upload the line **only when the delete
+returned `OK`**; then read the next one (`AT$SPOOL="read",<id>`, or
+`"read"` again). The delete fails with `-EBUSY` for the message the cloud is
+sending at that moment and with `-ENOENT` for one the cloud has already, and
+the line of neither must be uploaded. `pop` reads and deletes in one step: a
+line lost after it is lost for good.
+
+A message can still reach the cloud twice (accepted):
+
+1. Write-ahead, the message of the send: a reset or power loss between its
+   successful transfer and its delete leaves it stored; after the restart a
+   drain sends it again, or it is exported.
+2. A drain (both modes): a reset or power loss between the successful
+   transfer of a stored message and its delete, the same.
+3. A lost response (both modes, the message of the send and a drain): the
+   cloud takes a message when its last fragment arrives, before it answers.
+   When the answer does not come in time, the send fails and the message
+   stays (write-ahead, drain) or gets (on-failure) stored; the next attempt,
+   or its export, reaches the cloud again.
+
+The cloud deduplicates repeated uploads of the same line, but not a line and
+a message the device sent. A stored message goes out with the hash of the
+decoder it was encoded with: one stored by firmware whose decoder never
+reached the cloud (e.g. flashed over USB or SWD, and no session before the
+next update) cannot be decoded there.
+
 ## Supported versions
 
 | Component | Version |

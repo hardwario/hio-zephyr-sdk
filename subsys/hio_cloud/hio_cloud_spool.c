@@ -48,8 +48,7 @@ LOG_MODULE_REGISTER(hio_cloud_spool, CONFIG_HIO_CLOUD_LOG_LEVEL);
 #define STORED_AT_MIN   946684800LL
 /* Hex characters per call of the line callback */
 #define LINE_PIECE_LEN  64
-/* Test messages of hio_cloud_spool_fake(): count, CBOR length */
-#define FAKE_COUNT_MAX  100
+/* CBOR length of the test messages of hio_cloud_spool_fake() */
 #define FAKE_CBOR_LEN   16
 
 static K_MUTEX_DEFINE(m_spool_lock);
@@ -627,7 +626,7 @@ int hio_cloud_spool_fake(int count, k_timeout_t timeout)
 	hio_spool_id id;
 	int ret;
 
-	if (count < 1 || count > FAKE_COUNT_MAX) {
+	if (count < 1 || count > HIO_CLOUD_SPOOL_FAKE_MAX) {
 		return -EINVAL;
 	}
 

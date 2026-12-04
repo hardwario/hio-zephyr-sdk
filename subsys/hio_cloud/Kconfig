@@ -43,7 +43,8 @@ config HIO_CLOUD_ATCI
 	bool "HIO_CLOUD_ATCI"
 	default y if HIO_ATCI
 	help
-	  Register the AT$CONFIGHASH command.
+	  Register the AT$CONFIGHASH command and, with HIO_CLOUD_SPOOL, the
+	  AT$SPOOL command.
 
 config HIO_CLOUD_ATCI_CMD_AUTH_FLAGS
 	int "HIO_CLOUD ATCI commands authentication flags"
@@ -129,6 +130,13 @@ config HIO_CLOUD_SPOOL
 	  K_FOREVER with -EINVAL and hio_cloud_send() gives up after the
 	  `spool-send-timeout` item of the `cloud` config module. The calling
 	  thread needs the stack of the spool calls, see hio_spool.h.
+
+	  The AT$SPOOL and `cloud spool` shell commands make the spool calls in
+	  the ATCI thread and in the thread of a shell backend: the build fails
+	  unless HIO_ATCI_STACK_SIZE (with HIO_CLOUD_ATCI) and SHELL_STACK_SIZE
+	  (with the UART or RTT shell backend) are at least 4096. On the dummy
+	  shell backend (AT$SHELL, the shell of the cloud) only
+	  `cloud spool count` runs.
 
 if HIO_CLOUD_SPOOL
 

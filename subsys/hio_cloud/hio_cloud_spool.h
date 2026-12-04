@@ -25,6 +25,57 @@
 extern "C" {
 #endif
 
+/* Longest wait of the AT$SPOOL and `cloud spool` commands for the spool lock:
+ * a save of the cloud can hold it for seconds (LittleFS on SPI NOR flash:
+ * 0.35 to 3 s, peaks of about 18 s when the lookahead is refilled). */
+#define HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT K_SECONDS(30)
+
+/* Smallest stack [B] of a thread running the AT$SPOOL and `cloud spool`
+ * commands (the ATCI thread, the thread of a shell backend), which make the
+ * spool calls in that thread. The deepest one is hio_spool_save() of `fake`,
+ * about 3.6 KiB (static worst case, see hio_spool.h); the export needs
+ * hio_spool_load() (about 3.1 KiB) plus its line (hash, hex buffer, the line
+ * callback and the output of the ATCI or the shell). The rest, about 0.4 KiB,
+ * is for the frames of the command and of the ATCI or shell core. */
+#define HIO_CLOUD_SPOOL_CMD_STACK_SIZE 4096
+
+/* Largest number of test messages of hio_cloud_spool_fake() */
+#define HIO_CLOUD_SPOOL_FAKE_MAX 100
+
+/* An identifier no stored message has (LittleFS backend: UTC time of the save
+ * in milliseconds). The commands start an export with it, to tell whether the
+ * export set the identifier of a message (see hio_cloud_spool_read()). */
+#define HIO_CLOUD_SPOOL_ID_NONE UINT64_MAX
+
+/* Parses @p s, the whole of it a decimal identifier, into @p id. Returns false
+ * for NULL, an empty string, another character and a value above UINT64_MAX. */
+static inline bool hio_cloud_spool_parse_id(const char *s, hio_spool_id *id)
+{
+	uint64_t num = 0;
+
+	if (!s || !*s) {
+		return false;
+	}
+
+	for (; *s; s++) {
+		if (*s < '0' || *s > '9') {
+			return false;
+		}
+
+		unsigned int digit = *s - '0';
+
+		if (num > (UINT64_MAX - digit) / 10) {
+			return false;
+		}
+
+		num = num * 10 + digit;
+	}
+
+	*id = num;
+
+	return true;
+}
+
 /* Takes the spool lock, which serializes the spool operations of the cloud
  * and the state below. Held only briefly (a save, the pick and the load of a
  * message, a delete), never across a transfer. Lock order: the cloud lock

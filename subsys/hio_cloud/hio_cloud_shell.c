@@ -6,21 +6,29 @@
 
 #include "hio_cloud_backend.h"
 #include "hio_cloud_transfer.h"
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+#include "hio_cloud_spool.h"
+#endif
 
 /* HIO includes */
 #include <hio/hio_cloud.h>
 #include <hio/hio_config.h>
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+#include <hio/hio_spool.h>
+#endif
 
 /* Zephyr includes */
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
+#include <zephyr/shell/shell_dummy.h>
 
 /* Standard includes */
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 LOG_MODULE_REGISTER(hio_cloud_shell, CONFIG_HIO_CLOUD_LOG_LEVEL);
@@ -210,6 +218,206 @@ static int cmd_psk_set(const struct shell *shell, size_t argc, char **argv)
 	return 0;
 }
 
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+
+/* The commands run in the thread of the shell backend, see
+ * HIO_CLOUD_SPOOL_CMD_STACK_SIZE. The dummy backend runs them in the thread of
+ * its caller instead, but gets only `count` (spool_refused()), so the check
+ * applies to the backends with a thread of their own (UART, RTT). */
+BUILD_ASSERT(!(IS_ENABLED(CONFIG_SHELL_BACKEND_SERIAL) || IS_ENABLED(CONFIG_SHELL_BACKEND_RTT)) ||
+		     CONFIG_SHELL_STACK_SIZE >= HIO_CLOUD_SPOOL_CMD_STACK_SIZE,
+	     "CONFIG_SHELL_STACK_SIZE too small for `cloud spool` (CONFIG_HIO_CLOUD_SPOOL)");
+
+/* The dummy backend (AT$SHELL, the shell of the cloud) runs a command in the
+ * thread of its caller, whose stack is not sized for the spool calls */
+static bool spool_refused(const struct shell *shell)
+{
+	if (shell == shell_backend_dummy_get_ptr()) {
+		shell_error(shell, "not available on this shell, use AT$SPOOL");
+		return true;
+	}
+
+	return false;
+}
+
+struct spool_line {
+	const struct shell *shell;
+	const hio_spool_id *id;
+	bool open;
+};
+
+/* <id> <hex>; the identifier goes with the first piece (the export sets it
+ * before) */
+static int spool_line_cb(const char *hex, void *user_data)
+{
+	struct spool_line *line = user_data;
+
+	if (!line->open) {
+		line->open = true;
+		shell_fprintf(line->shell, SHELL_NORMAL, "%llu ", (unsigned long long)*line->id);
+	}
+
+	shell_fprintf(line->shell, SHELL_NORMAL, "%s", hex);
+
+	return 0;
+}
+
+static int spool_export(const struct shell *shell, const hio_spool_id *after, bool pop)
+{
+	hio_spool_id id = HIO_CLOUD_SPOOL_ID_NONE;
+	struct spool_line line = {.shell = shell, .id = &id};
+	int ret;
+
+	if (pop) {
+		ret = hio_cloud_spool_pop(&id, spool_line_cb, &line,
+					  HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
+	} else {
+		ret = hio_cloud_spool_read(after, &id, spool_line_cb, &line,
+					   HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
+	}
+
+	if (line.open) {
+		shell_fprintf(shell, SHELL_NORMAL, "\n");
+	}
+
+	if (ret == -ENOENT && id == HIO_CLOUD_SPOOL_ID_NONE) {
+		shell_print(shell, "no message");
+	} else if (ret && id != HIO_CLOUD_SPOOL_ID_NONE) {
+		/* Also a line cut short by an error */
+		shell_error(shell, "%s of message %llu failed: %d", pop ? "pop" : "read",
+			    (unsigned long long)id, ret);
+		return ret;
+	} else if (ret) {
+		shell_error(shell, "%s failed: %d", pop ? "pop" : "read", ret);
+		return ret;
+	}
+
+	shell_print(shell, "command succeeded");
+
+	return 0;
+}
+
+static int cmd_spool_count(const struct shell *shell, size_t argc, char **argv)
+{
+	int count;
+	int ret;
+
+	ret = hio_spool_count(&count);
+	if (ret) {
+		shell_error(shell, "hio_spool_count failed: %d", ret);
+		return ret;
+	}
+
+	shell_print(shell, "count: %d", count);
+	shell_print(shell, "size: %d", hio_spool_get_size());
+
+	shell_print(shell, "command succeeded");
+
+	return 0;
+}
+
+static int cmd_spool_read(const struct shell *shell, size_t argc, char **argv)
+{
+	hio_spool_id after;
+
+	if (spool_refused(shell)) {
+		return -ENOTSUP;
+	}
+
+	if (argc > 1 && !hio_cloud_spool_parse_id(argv[1], &after)) {
+		shell_error(shell, "invalid id: %s", argv[1]);
+		return -EINVAL;
+	}
+
+	return spool_export(shell, argc > 1 ? &after : NULL, false);
+}
+
+static int cmd_spool_pop(const struct shell *shell, size_t argc, char **argv)
+{
+	if (spool_refused(shell)) {
+		return -ENOTSUP;
+	}
+
+	return spool_export(shell, NULL, true);
+}
+
+static int cmd_spool_delete(const struct shell *shell, size_t argc, char **argv)
+{
+	hio_spool_id id;
+	int ret;
+
+	if (spool_refused(shell)) {
+		return -ENOTSUP;
+	}
+
+	if (!hio_cloud_spool_parse_id(argv[1], &id)) {
+		shell_error(shell, "invalid id: %s", argv[1]);
+		return -EINVAL;
+	}
+
+	ret = hio_cloud_spool_delete(id, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
+	if (ret) {
+		shell_error(shell, "hio_cloud_spool_delete failed: %d", ret);
+		return ret;
+	}
+
+	shell_print(shell, "command succeeded");
+
+	return 0;
+}
+
+static int cmd_spool_clear(const struct shell *shell, size_t argc, char **argv)
+{
+	int ret;
+
+	if (spool_refused(shell)) {
+		return -ENOTSUP;
+	}
+
+	ret = hio_cloud_spool_clear(HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
+	if (ret) {
+		shell_error(shell, "hio_cloud_spool_clear failed: %d", ret);
+		return ret;
+	}
+
+	shell_print(shell, "command succeeded");
+
+	return 0;
+}
+
+static int cmd_spool_fake(const struct shell *shell, size_t argc, char **argv)
+{
+	long count = 1;
+	int ret;
+
+	if (spool_refused(shell)) {
+		return -ENOTSUP;
+	}
+
+	if (argc > 1) {
+		char *end;
+
+		count = strtol(argv[1], &end, 10);
+		if (*end || count < 1 || count > HIO_CLOUD_SPOOL_FAKE_MAX) {
+			shell_error(shell, "invalid count: %s (1 to %d)", argv[1],
+				    HIO_CLOUD_SPOOL_FAKE_MAX);
+			return -EINVAL;
+		}
+	}
+
+	ret = hio_cloud_spool_fake(count, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
+	if (ret) {
+		shell_error(shell, "hio_cloud_spool_fake failed: %d", ret);
+		return ret;
+	}
+
+	shell_print(shell, "command succeeded");
+
+	return 0;
+}
+
+#endif /* CONFIG_HIO_CLOUD_SPOOL */
+
 static int print_help(const struct shell *shell, size_t argc, char **argv)
 {
 	if (argc > 1) {
@@ -247,6 +455,46 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 
 );
 
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+
+SHELL_STATIC_SUBCMD_SET_CREATE(
+
+	sub_cloud_spool,
+
+	SHELL_CMD_ARG(count, NULL, "Get the number of stored messages and the spool size.",
+		      cmd_spool_count, 1, 0),
+
+	SHELL_CMD_ARG(read, NULL,
+		      "Write out the line of the oldest message, or of the oldest one newer "
+		      "than <id>, as <id> <hex>. (format: [<id>]).",
+		      cmd_spool_read, 1, 1),
+
+	SHELL_CMD_ARG(pop, NULL, "Write out the line of the oldest message and delete it.",
+		      cmd_spool_pop, 1, 0),
+
+	SHELL_CMD_ARG(delete, NULL,
+		      "Delete a message; upload its line only once this succeeded. "
+		      "(format: <id>).",
+		      cmd_spool_delete, 2, 0),
+
+	SHELL_CMD_ARG(clear, NULL, "Delete all messages but the one being sent.", cmd_spool_clear,
+		      1, 0),
+
+	SHELL_CMD_ARG(fake, NULL, "Store test messages. (format: [<count>], 1 to 100).",
+		      cmd_spool_fake, 1, 1),
+
+	SHELL_SUBCMD_SET_END
+
+);
+
+#define SUB_CLOUD_SPOOL (&sub_cloud_spool)
+
+#else
+
+#define SUB_CLOUD_SPOOL NULL
+
+#endif
+
 SHELL_STATIC_SUBCMD_SET_CREATE(
 
 	sub_cloud,
@@ -262,6 +510,10 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(psk, &psk, "DTLS PSK commands.", print_help, 1, 0),
 
 	SHELL_CMD_ARG(firmware, &sub_cloud_firmware, "Firmware commands.", print_help, 1, 0),
+
+	SHELL_COND_CMD_ARG(CONFIG_HIO_CLOUD_SPOOL, spool, SUB_CLOUD_SPOOL,
+			   "Spool commands (delete a message before uploading its line).",
+			   print_help, 1, 0),
 
 	SHELL_SUBCMD_SET_END
 

@@ -1,0 +1,358 @@
+/*
+ * Copyright (c) 2026 HARDWARIO a.s.
+ *
+ * SPDX-License-Identifier: LicenseRef-HARDWARIO-5-Clause
+ */
+
+#include "mock_backend.h"
+#include "stubs.h"
+
+/* HIO includes */
+#include <hio/hio_atci.h>
+
+/* Zephyr includes */
+#include <zephyr/kernel.h>
+#include <zephyr/ztest.h>
+
+/* Standard includes */
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/*
+ * The AT$SPOOL command of hio_cloud_atci.c on an ATCI instance over the mock
+ * backend of the hio_atci tests, with the export functions stubbed
+ * (src/stubs.c). Each test checks the whole response.
+ */
+
+HIO_ATCI_DEFINE(test_atci, &mock_backend, 256, 100);
+
+#define WAIT_MS 1000
+
+static char m_snap[MOCK_TX_CAP_SIZE];
+
+/* Sends @p cmd and checks that the response is exactly @p expected */
+static void at_expect(const char *cmd, const char *expected)
+{
+	char line[128];
+
+	mock_tx_reset();
+	snprintf(line, sizeof(line), "%s\n", cmd);
+	mock_feed(line);
+
+	bool seen = mock_tx_wait_for(expected, WAIT_MS);
+
+	mock_tx_snapshot(m_snap, sizeof(m_snap));
+	zassert_true(seen, "%s: expected \"%s\", got \"%s\"", cmd, expected, m_snap);
+	zassert_str_equal(m_snap, expected, "%s: expected \"%s\", got \"%s\"", cmd, expected,
+			  m_snap);
+}
+
+/* The error response of AT$SPOOL: the error number in decimal */
+static const char *error_text(int err)
+{
+	static char text[32];
+
+	snprintf(text, sizeof(text), "ERROR: \"%d\"\r\n\r\n", err);
+
+	return text;
+}
+
+static void *suite_setup(void)
+{
+	int ret = hio_atci_init(&test_atci, NULL, false, 0);
+	zassert_ok(ret, "hio_atci_init failed: %d", ret);
+
+	mock_tx_reset();
+	mock_feed("AT\n");
+	zassert_true(mock_tx_wait_for("OK\r\n", WAIT_MS), "ATCI instance did not become active");
+
+	return NULL;
+}
+
+static void test_before(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	stub_reset();
+	mock_tx_reset();
+}
+
+ZTEST_SUITE(hio_cloud_atci, NULL, suite_setup, test_before, NULL, NULL);
+
+ZTEST(hio_cloud_atci, test_query)
+{
+	g_stub.count = 3;
+	g_stub.size = 10;
+
+	at_expect("AT$SPOOL?", "$SPOOL: 3,10\r\nOK\r\n");
+}
+
+ZTEST(hio_cloud_atci, test_query_error_numeric)
+{
+	g_stub.count_ret = -EIO;
+
+	at_expect("AT$SPOOL?", error_text(-EIO));
+}
+
+ZTEST(hio_cloud_atci, test_read_line)
+{
+	g_stub.set_id = true;
+	g_stub.id = STUB_ID_VECTOR;
+	g_stub.line = STUB_LINE_VECTOR;
+
+	at_expect("AT$SPOOL=\"read\"", "$SPOOL: 1763461760000,\"" STUB_LINE_VECTOR "\"\r\nOK\r\n");
+
+	zassert_equal(g_stub.read_calls, 1);
+	zassert_false(g_stub.after_set, "read without <id> must start at the oldest");
+	zassert_true(K_TIMEOUT_EQ(g_stub.timeout, K_SECONDS(30)), "lock timeout must be 30 s");
+}
+
+ZTEST(hio_cloud_atci, test_read_after_passes_id)
+{
+	g_stub.ret = -ENOENT;
+
+	at_expect("AT$SPOOL=\"read\",1763461760000", "OK\r\n");
+
+	zassert_equal(g_stub.read_calls, 1);
+	zassert_true(g_stub.after_set);
+	zassert_equal(g_stub.after, STUB_ID_VECTOR);
+}
+
+ZTEST(hio_cloud_atci, test_read_empty)
+{
+	g_stub.ret = -ENOENT;
+
+	at_expect("AT$SPOOL=\"read\"", "OK\r\n");
+
+	zassert_equal(g_stub.read_calls, 1);
+}
+
+static char m_long_line[2048 + 1];
+static char m_long_expected[2048 + 64];
+static size_t m_hook_tx_len[2];
+static char m_hook_snap[2][128];
+
+static void long_line_hook(int piece)
+{
+	if (piece < (int)ARRAY_SIZE(m_hook_tx_len)) {
+		m_hook_tx_len[piece] =
+			mock_tx_snapshot(m_hook_snap[piece], sizeof(m_hook_snap[piece]));
+	}
+}
+
+ZTEST(hio_cloud_atci, test_long_line_streamed)
+{
+	for (size_t i = 0; i < sizeof(m_long_line) - 1; i++) {
+		m_long_line[i] = "0123456789abcdef"[i % 16];
+	}
+	m_long_line[sizeof(m_long_line) - 1] = '\0';
+
+	g_stub.set_id = true;
+	g_stub.id = 5;
+	g_stub.line = m_long_line;
+	g_stub.hook = long_line_hook;
+
+	snprintf(m_long_expected, sizeof(m_long_expected), "$SPOOL: 5,\"%s\"\r\nOK\r\n",
+		 m_long_line);
+
+	at_expect("AT$SPOOL=\"read\"", m_long_expected);
+
+	/* Nothing before the first piece; the prefix goes out with it, the
+	 * pieces go out as they come */
+	zassert_equal(m_hook_tx_len[0], 0, "output before the first piece: \"%s\"", m_hook_snap[0]);
+	zassert_equal(m_hook_tx_len[1], strlen("$SPOOL: 5,\"") + 64);
+	zassert_mem_equal(m_hook_snap[1], "$SPOOL: 5,\"", strlen("$SPOOL: 5,\""));
+	zassert_mem_equal(&m_hook_snap[1][strlen("$SPOOL: 5,\"")], m_long_line, 64);
+}
+
+ZTEST(hio_cloud_atci, test_pop_ok)
+{
+	g_stub.set_id = true;
+	g_stub.id = 7;
+	g_stub.line = STUB_LINE_VECTOR;
+
+	at_expect("AT$SPOOL=\"pop\"", "$SPOOL: 7,\"" STUB_LINE_VECTOR "\"\r\nOK\r\n");
+
+	zassert_equal(g_stub.pop_calls, 1);
+	zassert_equal(g_stub.read_calls, 0);
+	zassert_true(K_TIMEOUT_EQ(g_stub.timeout, K_SECONDS(30)), "lock timeout must be 30 s");
+}
+
+ZTEST(hio_cloud_atci, test_pop_empty)
+{
+	g_stub.ret = -ENOENT;
+
+	at_expect("AT$SPOOL=\"pop\"", "OK\r\n");
+}
+
+ZTEST(hio_cloud_atci, test_pop_bad_item_reports_id)
+{
+	char expected[64];
+
+	g_stub.set_id = true;
+	g_stub.id = 5;
+	g_stub.ret = -EBADMSG;
+
+	snprintf(expected, sizeof(expected), "$SPOOL: 5,\"\"\r\n%s", error_text(-EBADMSG));
+	at_expect("AT$SPOOL=\"pop\"", expected);
+}
+
+ZTEST(hio_cloud_atci, test_read_bad_item_reports_id)
+{
+	char expected[64];
+
+	g_stub.set_id = true;
+	g_stub.id = 6;
+	g_stub.ret = -ERANGE;
+
+	snprintf(expected, sizeof(expected), "$SPOOL: 6,\"\"\r\n%s", error_text(-ERANGE));
+	at_expect("AT$SPOOL=\"read\"", expected);
+}
+
+ZTEST(hio_cloud_atci, test_pop_busy)
+{
+	char expected[64];
+
+	g_stub.set_id = true;
+	g_stub.id = 9;
+	g_stub.ret = -EBUSY;
+
+	snprintf(expected, sizeof(expected), "$SPOOL: 9,\"\"\r\n%s", error_text(-EBUSY));
+	at_expect("AT$SPOOL=\"pop\"", expected);
+}
+
+ZTEST(hio_cloud_atci, test_pop_lock_timeout)
+{
+	g_stub.ret = -EAGAIN;
+
+	at_expect("AT$SPOOL=\"pop\"", error_text(-EAGAIN));
+}
+
+ZTEST(hio_cloud_atci, test_pop_error_mid_line_closed)
+{
+	g_stub.set_id = true;
+	g_stub.id = 3;
+	g_stub.line = STUB_LINE_VECTOR STUB_LINE_VECTOR;
+	g_stub.pieces = 1;
+	g_stub.ret = -EIO;
+
+	at_expect("AT$SPOOL=\"pop\"",
+		  "$SPOOL: 3,\"" STUB_LINE_VECTOR "\"\r\nERROR: \"-5\"\r\n\r\n");
+}
+
+/* BL12: the number, not the text of the ATCI core ("Permission denied") */
+ZTEST(hio_cloud_atci, test_read_token_unset_numeric)
+{
+	g_stub.set_id = true;
+	g_stub.id = STUB_ID_VECTOR;
+	g_stub.ret = -EACCES;
+
+	at_expect("AT$SPOOL=\"read\"", "$SPOOL: 1763461760000,\"\"\r\nERROR: \"-13\"\r\n\r\n");
+}
+
+/* A storage error before a message was picked: no identifier */
+ZTEST(hio_cloud_atci, test_read_error_without_id)
+{
+	g_stub.ret = -EIO;
+
+	at_expect("AT$SPOOL=\"read\"", "ERROR: \"-5\"\r\n\r\n");
+}
+
+ZTEST(hio_cloud_atci, test_delete)
+{
+	at_expect("AT$SPOOL=\"delete\",1763461760000", "OK\r\n");
+
+	zassert_equal(g_stub.delete_calls, 1);
+	zassert_equal(g_stub.delete_id, STUB_ID_VECTOR);
+	zassert_true(K_TIMEOUT_EQ(g_stub.timeout, K_SECONDS(30)), "lock timeout must be 30 s");
+}
+
+ZTEST(hio_cloud_atci, test_delete_enoent)
+{
+	g_stub.ret = -ENOENT;
+
+	at_expect("AT$SPOOL=\"delete\",5", error_text(-ENOENT));
+
+	zassert_equal(g_stub.delete_id, 5);
+}
+
+ZTEST(hio_cloud_atci, test_delete_busy)
+{
+	g_stub.ret = -EBUSY;
+
+	at_expect("AT$SPOOL=\"delete\",5", error_text(-EBUSY));
+}
+
+ZTEST(hio_cloud_atci, test_clear)
+{
+	at_expect("AT$SPOOL=\"clear\"", "OK\r\n");
+
+	zassert_equal(g_stub.clear_calls, 1);
+	zassert_true(K_TIMEOUT_EQ(g_stub.timeout, K_SECONDS(30)), "lock timeout must be 30 s");
+}
+
+ZTEST(hio_cloud_atci, test_fake_default_1)
+{
+	at_expect("AT$SPOOL=\"fake\"", "OK\r\n");
+
+	zassert_equal(g_stub.fake_calls, 1);
+	zassert_equal(g_stub.fake_count, 1);
+
+	at_expect("AT$SPOOL=\"fake\",3", "OK\r\n");
+
+	zassert_equal(g_stub.fake_calls, 2);
+	zassert_equal(g_stub.fake_count, 3);
+}
+
+ZTEST(hio_cloud_atci, test_fake_range)
+{
+	at_expect("AT$SPOOL=\"fake\",0", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"fake\",101", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"fake\",-1", error_text(-EINVAL));
+
+	zassert_equal(g_stub.fake_calls, 0);
+
+	at_expect("AT$SPOOL=\"fake\",100", "OK\r\n");
+
+	zassert_equal(g_stub.fake_calls, 1);
+	zassert_equal(g_stub.fake_count, 100);
+}
+
+ZTEST(hio_cloud_atci, test_test_cmd)
+{
+	at_expect("AT$SPOOL=?",
+		  "$SPOOL: (\"read\",\"pop\",\"delete\",\"clear\",\"fake\")\r\nOK\r\n");
+}
+
+ZTEST(hio_cloud_atci, test_unknown_subcommand)
+{
+	at_expect("AT$SPOOL=\"foo\"", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"readx\"", error_text(-EINVAL));
+	at_expect("AT$SPOOL=read", error_text(-EINVAL));
+}
+
+ZTEST(hio_cloud_atci, test_bad_arguments)
+{
+	at_expect("AT$SPOOL=\"read\",", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"read\",12x", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"read\",18446744073709551616", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"read\",1,2", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"pop\",1", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"delete\"", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"delete\",-1", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"clear\",1", error_text(-EINVAL));
+	at_expect("AT$SPOOL=\"fake\",", error_text(-EINVAL));
+
+	zassert_equal(g_stub.read_calls + g_stub.pop_calls + g_stub.delete_calls +
+			      g_stub.clear_calls + g_stub.fake_calls,
+		      0);
+
+	/* The largest identifier */
+	g_stub.ret = -ENOENT;
+	at_expect("AT$SPOOL=\"read\",18446744073709551615", "OK\r\n");
+	zassert_equal(g_stub.after, UINT64_MAX);
+}
