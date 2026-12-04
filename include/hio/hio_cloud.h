@@ -590,6 +590,24 @@ int hio_cloud_cbor_put_raw(zcbor_state_t *zs, const void *cbor, size_t len);
  */
 void hio_cloud_cbor_put_key_ts(zcbor_state_t *zs, uint32_t key, int64_t ts);
 
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+/**
+ * @brief Callback receiving one piece of the export line of a stored message.
+ *
+ * The pieces of one line, concatenated in the order of the calls, are the
+ * line. The callback must not block indefinitely: the spool waits for it.
+ *
+ * @param hex       NUL-terminated lowercase hex, 1 to 64 characters.
+ * @param user_data User data passed by the caller of the export function.
+ *
+ * @retval 0        Continue.
+ * @retval negative Error (negative errno) which stops the export and is
+ *                  returned to the caller of the export function unchanged.
+ * @retval positive Not allowed; treated as -EINVAL.
+ */
+typedef int (*hio_cloud_spool_line_cb)(const char *hex, void *user_data);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

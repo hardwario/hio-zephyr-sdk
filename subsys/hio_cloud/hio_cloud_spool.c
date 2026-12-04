@@ -4,20 +4,48 @@
  * SPDX-License-Identifier: LicenseRef-HARDWARIO-5-Clause
  */
 
-/* Spool state of the cloud, built only with CONFIG_HIO_CLOUD_SPOOL */
+/* Spool state of the cloud and the export line, built only with
+ * CONFIG_HIO_CLOUD_SPOOL */
 
 #include "hio_cloud_spool.h"
+#include "hio_cloud_msg.h"
+#include "hio_cloud_util.h"
 
 /* HIO includes */
+#include <hio/hio_cloud.h>
 #include <hio/hio_spool.h>
 
 /* Zephyr includes */
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 #include <zephyr/sys/__assert.h>
+#include <zephyr/sys/byteorder.h>
 
 /* Standard includes */
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+LOG_MODULE_REGISTER(hio_cloud_spool, CONFIG_HIO_CLOUD_LOG_LEVEL);
+
+/* Export line, version 0x01: version, serial number (u32 BE), stored_at (u64
+ * BE), decoder hash, CBOR, tag */
+#define LINE_VERSION    0x01
+#define LINE_PREFIX_LEN (1 + 4 + 8)
+#define LINE_TAG_LEN    8
+#define LINE_KEY        "hio-spool"
+#define LINE_KEY_LEN    (sizeof(LINE_KEY) - 1)
+#define LINE_TOKEN_LEN  16
+/* Stored frame: UL_UPLOAD_DATA, decoder hash (8 B), CBOR of 1 to 16375 B */
+#define FRAME_HDR_LEN   9
+#define FRAME_MIN_LEN   (FRAME_HDR_LEN + 1)
+#define FRAME_MAX_LEN   (FRAME_HDR_LEN + 16375)
+/* 2000-01-01T00:00:00Z: an older stored_at means the RTC was not set */
+#define STORED_AT_MIN   946684800LL
+/* Hex characters per call of the line callback */
+#define LINE_PIECE_LEN  64
 
 static K_MUTEX_DEFINE(m_spool_lock);
 
@@ -81,4 +109,235 @@ bool hio_cloud_spool_get_sent(hio_spool_id *id)
 	}
 
 	return m_sent_set;
+}
+
+/* First read of a frame: the checks and the tag */
+struct render_hash {
+	struct hio_cloud_hash hash;
+	size_t len;
+	/* A failed hio_cloud_hash_update() released the hash itself */
+	bool released;
+	int err;
+};
+
+static int render_hash_chunk(const void *data, size_t len, void *user_data)
+{
+	struct render_hash *ctx = user_data;
+	const uint8_t *p = data;
+	int ret;
+
+	/* Also when the source goes on after an error */
+	if (ctx->err) {
+		return ctx->err;
+	}
+
+	if (!len) {
+		return 0;
+	}
+
+	if (!ctx->len && p[0] != UL_UPLOAD_DATA) {
+		LOG_WRN("Not a data message");
+		ctx->err = -EBADMSG;
+		return ctx->err;
+	}
+
+	/* Stops the read of a long message early */
+	if (len > FRAME_MAX_LEN - ctx->len) {
+		LOG_WRN("Message over %d B", FRAME_MAX_LEN);
+		ctx->err = -EFBIG;
+		return ctx->err;
+	}
+
+	/* The message type is not part of the line */
+	if (!ctx->len) {
+		p++;
+		len--;
+		ctx->len = 1;
+	}
+
+	if (len) {
+		ret = hio_cloud_hash_update(&ctx->hash, p, len);
+		if (ret) {
+			ctx->released = true;
+			ctx->err = ret;
+			return ctx->err;
+		}
+
+		ctx->len += len;
+	}
+
+	return 0;
+}
+
+/* Second read of a frame: the output */
+struct render_hex {
+	hio_cloud_spool_line_cb cb;
+	void *user_data;
+	/* Frame length at the first read, and so far */
+	size_t frame_len;
+	size_t len;
+	int err;
+	size_t n;
+	char hex[LINE_PIECE_LEN + 1];
+};
+
+static int render_hex_flush(struct render_hex *ctx)
+{
+	int ret;
+
+	if (!ctx->n) {
+		return 0;
+	}
+
+	ctx->hex[ctx->n] = '\0';
+	ctx->n = 0;
+
+	ret = ctx->cb(ctx->hex, ctx->user_data);
+	if (ret) {
+		ctx->err = ret < 0 ? ret : -EINVAL;
+	}
+
+	return ctx->err;
+}
+
+static int render_hex_put(struct render_hex *ctx, const uint8_t *p, size_t len)
+{
+	static const char digits[] = "0123456789abcdef";
+	int ret;
+
+	for (size_t i = 0; i < len; i++) {
+		ctx->hex[ctx->n++] = digits[p[i] >> 4];
+		ctx->hex[ctx->n++] = digits[p[i] & 0x0f];
+
+		if (ctx->n == LINE_PIECE_LEN) {
+			ret = render_hex_flush(ctx);
+			if (ret) {
+				return ret;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int render_hex_chunk(const void *data, size_t len, void *user_data)
+{
+	struct render_hex *ctx = user_data;
+	const uint8_t *p = data;
+	size_t skip;
+
+	if (ctx->err) {
+		return ctx->err;
+	}
+
+	if (len > ctx->frame_len - ctx->len) {
+		LOG_ERR("Message longer at the second read");
+		ctx->err = -EIO;
+		return ctx->err;
+	}
+
+	/* The message type, checked at the first read */
+	skip = !ctx->len && len ? 1 : 0;
+	ctx->len += len;
+
+	return render_hex_put(ctx, p + skip, len - skip);
+}
+
+int hio_cloud_spool_render(uint32_t sn, const uint8_t token[16], int64_t stored_at,
+			   hio_cloud_spool_src src, void *src_ctx, hio_cloud_spool_line_cb cb,
+			   void *user_data)
+{
+	uint8_t head[LINE_KEY_LEN + LINE_TOKEN_LEN + LINE_PREFIX_LEN];
+	uint8_t *prefix = &head[LINE_KEY_LEN + LINE_TOKEN_LEN];
+	uint8_t tag[LINE_TAG_LEN];
+	struct render_hash hctx = {0};
+	struct render_hex xctx = {0};
+	int ret;
+
+	if (!token || !src || !cb) {
+		return -EINVAL;
+	}
+
+	if (!sn) {
+		LOG_WRN("Serial number not set");
+		return -ENODEV;
+	}
+
+	if (stored_at < STORED_AT_MIN) {
+		LOG_WRN("Stored with the RTC not set");
+		return -ERANGE;
+	}
+
+	/* "hio-spool" || token || version, serial number, stored_at */
+	memcpy(head, LINE_KEY, LINE_KEY_LEN);
+	memcpy(&head[LINE_KEY_LEN], token, LINE_TOKEN_LEN);
+	prefix[0] = LINE_VERSION;
+	sys_put_be32(sn, &prefix[1]);
+	sys_put_be64((uint64_t)stored_at, &prefix[5]);
+
+	/* First read: the checks and the tag, no output */
+	ret = hio_cloud_hash_begin(&hctx.hash);
+	if (ret) {
+		return ret;
+	}
+
+	ret = hio_cloud_hash_update(&hctx.hash, head, sizeof(head));
+	if (ret) {
+		/* The failed update released the hash */
+		return ret;
+	}
+
+	ret = src(src_ctx, render_hash_chunk, &hctx);
+	if (hctx.err) {
+		ret = hctx.err;
+	}
+
+	if (!ret && hctx.len < FRAME_MIN_LEN) {
+		LOG_WRN("Message too short: %zu B", hctx.len);
+		ret = -EBADMSG;
+	}
+
+	if (ret) {
+		if (!hctx.released) {
+			hio_cloud_hash_abort(&hctx.hash);
+		}
+
+		return ret;
+	}
+
+	ret = hio_cloud_hash_finish(&hctx.hash, tag);
+	if (ret) {
+		return ret;
+	}
+
+	/* Second read: the output */
+	xctx.cb = cb;
+	xctx.user_data = user_data;
+	xctx.frame_len = hctx.len;
+
+	ret = render_hex_put(&xctx, prefix, LINE_PREFIX_LEN);
+	if (ret) {
+		return ret;
+	}
+
+	ret = src(src_ctx, render_hex_chunk, &xctx);
+	if (xctx.err) {
+		return xctx.err;
+	}
+
+	if (ret) {
+		return ret;
+	}
+
+	if (xctx.len != xctx.frame_len) {
+		LOG_ERR("Message shorter at the second read");
+		return -EIO;
+	}
+
+	ret = render_hex_put(&xctx, tag, sizeof(tag));
+	if (ret) {
+		return ret;
+	}
+
+	return render_hex_flush(&xctx);
 }

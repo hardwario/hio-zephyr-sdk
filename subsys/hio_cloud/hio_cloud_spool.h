@@ -7,10 +7,11 @@
 #ifndef HIO_SUBSYS_HIO_CLOUD_SPOOL_H_
 #define HIO_SUBSYS_HIO_CLOUD_SPOOL_H_
 
-/* Spool state of the cloud (CONFIG_HIO_CLOUD_SPOOL): the spool lock and the
- * identifiers of the messages the cloud is sending */
+/* Spool state of the cloud (CONFIG_HIO_CLOUD_SPOOL): the spool lock, the
+ * identifiers of the messages the cloud is sending, and the export line */
 
 /* HIO includes */
+#include <hio/hio_cloud.h>
 #include <hio/hio_spool.h>
 
 /* Zephyr includes */
@@ -18,6 +19,7 @@
 
 /* Standard includes */
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,6 +52,38 @@ void hio_cloud_spool_set_sent(const hio_spool_id *id);
 /* Whether a message is sent and not deleted; its identifier into @p id (may be
  * NULL), which is left untouched when none is. The spool lock must be held. */
 bool hio_cloud_spool_get_sent(hio_spool_id *id);
+
+/* Source of a stored frame (UL_UPLOAD_DATA, decoder hash, CBOR) for
+ * hio_cloud_spool_render(): passes the whole frame to @p cb in chunks, in
+ * order, and returns 0, or stops at the first negative value of @p cb and
+ * returns it, or returns its own negative error. hio_spool_load_cb() fits. */
+typedef int (*hio_cloud_spool_src)(void *ctx, hio_spool_chunk_cb cb, void *cb_data);
+
+/* Renders the frame of @p src as an export line: version 0x01, @p sn and
+ * @p stored_at (both big-endian), the frame without its first byte (decoder
+ * hash and CBOR) and the tag, the XOR-folded SHA-256 over "hio-spool", the
+ * claim token @p token (16 raw bytes) and the bytes of the line before the tag.
+ * Passes the line to @p cb as lowercase hex in pieces of at most 64 characters.
+ *
+ * Reads @p src twice: first to check the frame and compute the tag, then for
+ * the output, so nothing goes to @p cb for a rejected frame. Logs neither the
+ * token nor the line.
+ *
+ * @retval 0        The whole line went to @p cb.
+ * @retval -EINVAL  An argument is NULL, @p cb returned a positive value, or the
+ *                  hash failed.
+ * @retval -ENODEV  @p sn is 0.
+ * @retval -ERANGE  @p stored_at is before 2000-01-01 (the RTC was not set).
+ * @retval -EBADMSG The frame is not a data message (UL_UPLOAD_DATA), or has no
+ *                  CBOR.
+ * @retval -EFBIG   The CBOR is longer than 16375 bytes.
+ * @retval -EIO     The frame was longer or shorter at the second read; part of
+ *                  the line may have gone to @p cb.
+ * @retval <0       The error of @p src or of @p cb; the output stops at an
+ *                  error of @p cb. */
+int hio_cloud_spool_render(uint32_t sn, const uint8_t token[16], int64_t stored_at,
+			   hio_cloud_spool_src src, void *src_ctx, hio_cloud_spool_line_cb cb,
+			   void *user_data);
 
 #ifdef __cplusplus
 }

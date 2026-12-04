@@ -91,12 +91,21 @@ if(TEST_SPOOL)
   endif()
   target_sources(app PRIVATE
 	${HIO_CLOUD_DIR}/hio_cloud_config.c
+	${HIO_CLOUD_DIR}/hio_cloud_hash.c
 	${HIO_CLOUD_DIR}/hio_cloud_spool.c
 	src/fake_spool.c
 	src/test_spool_cb.c
 	src/test_spool_drain.c
+	src/test_spool_line.c
 	src/test_spool_send.c
 	src/test_spool_state.c
 	src/test_spool_store.c
+  )
+  # Counts the hash calls of the export line, see src/test_spool_line.c
+  target_link_options(app PUBLIC
+	-Wl,--wrap=hio_cloud_hash_begin
+	-Wl,--wrap=hio_cloud_hash_update
+	-Wl,--wrap=hio_cloud_hash_finish
+	-Wl,--wrap=hio_cloud_hash_abort
   )
 endif()

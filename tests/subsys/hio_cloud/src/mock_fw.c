@@ -14,11 +14,15 @@
 
 /* Zephyr includes */
 #include <zephyr/dfu/mcuboot.h>
+#include <zephyr/logging/log.h>
 
 /* Standard includes */
 #include <errno.h>
 #include <stdbool.h>
 #include <string.h>
+
+/* The log module of hio_cloud_util.c, which hio_cloud_hash.c logs into */
+LOG_MODULE_REGISTER(cloud_util, CONFIG_HIO_CLOUD_LOG_LEVEL);
 
 const uint8_t TEST_FW_UPDATE_ID[16] = {0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87,
 				       0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f};
