@@ -39,6 +39,9 @@
 
 #define EVENT_STARTED_SET     BIT(0)
 #define EVENT_INITIALIZED_SET BIT(1)
+/* A transfer of a send call deferred a downlink, see send_finish(); set and
+ * cleared with m_lock held. A bit here instead of a flag adds no RAM. */
+#define EVENT_POLL_DEFERRED   BIT(2)
 #define WORK_Q_STACK_SIZE     4096
 #define WORK_Q_PRIORITY       K_LOWEST_APPLICATION_THREAD_PRIO
 /* Between the failed attempts of an init step, so a lasting error does not spin. */
@@ -294,13 +297,15 @@ static K_TIMER_DEFINE(m_poll_timer, poll_timer_handler, NULL);
  *                        downlink and the uplink of its response all get the
  *                        time left until it.
  * @param defer_downlink  When true, an appended downlink is NOT fetched or
- *                        processed here; instead the poll worker is scheduled to
- *                        pull and process it on the work queue. Used by callers
- *                        running on the application stack (hio_cloud_send_data),
- *                        so heavy downlink work (config/shell/firmware DFU write,
- *                        reboot) never runs on the app stack. The FLAP server
- *                        holds an unprocessed downlink for the next poll, so the
- *                        re-fetch on the worker is safe.
+ *                        processed here; instead EVENT_POLL_DEFERRED is set and
+ *                        send_finish() schedules the poll worker to pull and
+ *                        process it on the work queue, once per send call. Used
+ *                        by the send functions, which run on the application
+ *                        stack (hio_cloud_send_data), so heavy downlink work
+ *                        (config/shell/firmware DFU write, reboot) never runs on
+ *                        the app stack. The FLAP server holds an unprocessed
+ *                        downlink for the next poll, so the re-fetch on the
+ *                        worker is safe.
  */
 static int transfer(struct hio_buf *buf, k_timepoint_t end, bool defer_downlink)
 {
@@ -334,7 +339,7 @@ static int transfer(struct hio_buf *buf, k_timepoint_t end, bool defer_downlink)
 		if (defer_downlink) {
 			/* Do not fetch/process the downlink on the caller's stack;
 			 * let the poll worker pull it (server holds it). */
-			k_work_submit_to_queue(&m_work_q, &m_poll_work);
+			k_event_post(&m_cloud_events, EVENT_POLL_DEFERRED);
 			return 0;
 		}
 
@@ -933,11 +938,19 @@ int hio_cloud_send(const void *buf, size_t len)
 	return send_data(buf, len, timeout, spool);
 }
 
-/* Common exit of the send functions: releases m_lock (taken by the caller) and
- * logs success. Passes @p ret through. */
+/* Common exit of the send functions: releases m_lock (taken by the caller),
+ * schedules the poll worker when a transfer of the call deferred a downlink
+ * (also of a drained message), and logs success. Passes @p ret through. */
 static int send_finish(int ret)
 {
+	bool poll = k_event_clear(&m_cloud_events, EVENT_POLL_DEFERRED) != 0;
+
 	k_mutex_unlock(&m_lock);
+
+	/* Once the lock is free, so that the poll does not wait for it */
+	if (poll) {
+		k_work_submit_to_queue(&m_work_q, &m_poll_work);
+	}
 
 	if (!ret) {
 		LOG_INF("Request SEND finished");
@@ -964,16 +977,67 @@ static int send_transfer(k_timepoint_t end)
  * callback writes a line out, which must not stop the send for ever. */
 #define SPOOL_LOCK_TIMEOUT K_SECONDS(30)
 
-/* Stores the message in m_transfer_buf; waits at most @p timeout for the spool
- * lock. With @p inflight, the stored message is marked in flight in the same
- * hold of the lock, so that no export takes it before its transfer. m_lock must
- * be held: no transfer runs then, so any earlier in-flight mark is stale (left by
- * a cleanup that timed out) and is replaced.
+/* The drain sends a message only with this much of the deadline left for
+ * each of its fragments, as the transport needs it before the attempt of each
+ * fragment (TRANSFER_ATTEMPT_MIN of hio_cloud_transfer.c) [s] */
+#define SPOOL_DRAIN_FRAGMENT_MIN_S 5
+
+/* Longest drain of a send call, which holds the cloud lock meanwhile */
+#define SPOOL_DRAIN_MAX K_SECONDS(CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX)
+
+/* Wait for the spool lock before a step that needs the deadline @p end: at
+ * most SPOOL_LOCK_TIMEOUT and at most until @p end */
+static k_timeout_t spool_lock_timeout(k_timepoint_t end)
+{
+	k_timepoint_t lock_end = sys_timepoint_calc(SPOOL_LOCK_TIMEOUT);
+
+	if (sys_timepoint_cmp(end, lock_end) < 0) {
+		lock_end = end;
+	}
+
+	return sys_timepoint_timeout(lock_end);
+}
+
+/* Retries the delete of the message marked sent; the spool lock must be held.
+ * Clears the mark once the message is gone.
  *
- * @retval 0       Stored as @p id.
- * @retval -EBUSY  The spool lock was not acquired.
- * @retval -EAGAIN The RTC is not set.
- * @retval <0      Another save error. */
+ * @retval 0  No message is marked sent (any more).
+ * @retval <0 The delete failed again; the message stays marked sent. */
+static int spool_delete_sent_locked(void)
+{
+	hio_spool_id id;
+
+	if (!hio_cloud_spool_get_sent(&id)) {
+		return 0;
+	}
+
+	int ret = hio_spool_delete(id);
+
+	if (ret && ret != -ENOENT) {
+		LOG_ERR("Call `hio_spool_delete` of sent message %llu failed: %d",
+			(unsigned long long)id, ret);
+		return ret;
+	}
+
+	hio_cloud_spool_set_sent(NULL);
+
+	return 0;
+}
+
+/* Stores the message in m_transfer_buf; waits at most @p timeout for the spool
+ * lock. With @p inflight (write-ahead, before the transfer), the stored message
+ * is marked in flight in the same hold of the lock, so that no export takes it
+ * before its transfer; a message marked sent is deleted before, and while its
+ * delete fails nothing is stored, so that a failed delete after the transfer
+ * cannot take its mark (and let it go out again). m_lock must be held: no
+ * transfer runs then, so any earlier in-flight mark is stale (left by a cleanup
+ * that timed out) and is replaced.
+ *
+ * @retval 0         Stored as @p id.
+ * @retval -EBUSY    The spool lock was not acquired.
+ * @retval -EAGAIN   The RTC is not set.
+ * @retval -EALREADY With @p inflight: a message marked sent cannot be deleted.
+ * @retval <0        Another save error. */
 static int spool_store_current(k_timeout_t timeout, bool inflight, hio_spool_id *id)
 {
 	if (hio_cloud_spool_lock(timeout)) {
@@ -981,32 +1045,39 @@ static int spool_store_current(k_timeout_t timeout, bool inflight, hio_spool_id 
 		return -EBUSY;
 	}
 
-	int ret;
+	int ret = inflight ? spool_delete_sent_locked() : 0;
 
-	ret = hio_spool_save(hio_buf_get_mem(&m_transfer_buf), hio_buf_get_used(&m_transfer_buf),
-			     id);
+	if (ret) {
+		ret = -EALREADY;
+	} else {
+		ret = hio_spool_save(hio_buf_get_mem(&m_transfer_buf),
+				     hio_buf_get_used(&m_transfer_buf), id);
+	}
 
 	hio_cloud_spool_set_inflight(!ret && inflight ? id : NULL);
 
 	hio_cloud_spool_unlock();
 
-	if (ret) {
+	if (ret == -EALREADY) {
+		LOG_WRN("Message not stored: a sent message is not deleted");
+	} else if (ret) {
 		LOG_ERR("Call `hio_spool_save` failed: %d", ret);
 	}
 
 	return ret;
 }
 
-/* After the transfer of the message @p id stored by spool_store_current():
- * deletes it when @p transfer_ret is 0 and clears its in-flight mark. A sent
- * message whose delete fails is marked sent instead: the drain only deletes
- * it, the export skips it. Waits at most SPOOL_LOCK_TIMEOUT for the spool
- * lock; then the message stays stored with its in-flight mark (until the next
- * save replaces it), and a sent one goes out again later (an accepted
- * duplicate).
+/* After the transfer of the stored message @p id (the current one or a
+ * drained one), marked in flight: deletes it when @p transfer_ret is 0 and
+ * clears its in-flight mark. A sent message whose delete fails is marked sent
+ * instead: the drain only deletes it, the export skips it. Waits at most
+ * SPOOL_LOCK_TIMEOUT for the spool lock; then the message stays stored with
+ * its in-flight mark (until the next save or drain replaces or clears it), and
+ * a sent one goes out again later (an accepted duplicate).
  *
- * @return Whether the spool may be drained: the message is sent and deleted. */
-static bool spool_finish_current(hio_spool_id id, int transfer_ret)
+ * @return Whether the message is sent and deleted, so that the drain may
+ *         start or go on. */
+static bool spool_finish_transfer(hio_spool_id id, int transfer_ret)
 {
 	int ret = hio_cloud_spool_lock(SPOOL_LOCK_TIMEOUT);
 
@@ -1025,6 +1096,9 @@ static bool spool_finish_current(hio_spool_id id, int transfer_ret)
 		}
 
 		if (ret) {
+			/* Never overwritten: the write-ahead save and the drain
+			 * delete a message marked sent first, or stop */
+			__ASSERT(!hio_cloud_spool_get_sent(NULL), "sent message overwritten");
 			hio_cloud_spool_set_sent(&id);
 		}
 	}
@@ -1045,14 +1119,168 @@ static bool spool_finish_current(hio_spool_id id, int transfer_ret)
 int hio_cloud_test_drain_calls;
 #endif
 
-/* Sends the stored messages, oldest first, in the time left until @p end */
+/* Whether the time left until @p end is enough for a drained message of
+ * @p fragments fragments */
+static bool drain_time_left(k_timepoint_t end, int fragments)
+{
+	k_timepoint_t need = sys_timepoint_calc(K_SECONDS(SPOOL_DRAIN_FRAGMENT_MIN_S * fragments));
+
+	return sys_timepoint_cmp(end, need) >= 0;
+}
+
+/* Fragments of the uplink of the message in m_transfer_buf, at least 1 */
+static int drain_fragments(void)
+{
+	int fragments = 0;
+
+	if (m_backend->uplink_fragments) {
+		fragments = m_backend->uplink_fragments(hio_buf_get_used(&m_transfer_buf));
+	}
+
+	return MAX(fragments, 1);
+}
+
+/* First step of a drain, under the spool lock: clears a stale in-flight mark
+ * and retries the delete of the message marked sent (it must not go out
+ * again).
+ *
+ * @retval 0  Done; nothing is marked sent.
+ * @retval <0 The delete failed again: the drain stops. */
+static int drain_start_locked(void)
+{
+	/* No transfer runs while m_lock is held: a mark left by a cleanup that
+	 * timed out would hide its message from the export */
+	hio_cloud_spool_set_inflight(NULL);
+
+	return spool_delete_sent_locked();
+}
+
+/* Next step of a drain, under the spool lock: picks the message after
+ * @p *id (with @p first the oldest one), loads it into m_transfer_buf and
+ * marks it in flight. The drain visits each message at most once, so a
+ * message it cannot load does not stop it.
+ *
+ * @retval 0  Loaded as @p *id and marked in flight.
+ * @retval 1  Skipped (@p *id is the one picked); the drain goes on.
+ * @retval <0 The drain stops: -ENOENT no message left, -ETIMEDOUT the load
+ *            took the time left for the transfer, -EAGAIN or other error. */
+static int drain_load_locked(k_timepoint_t end, bool first, hio_spool_id *id)
+{
+	int ret = first ? hio_spool_peek(id) : hio_spool_read_after(*id, id);
+
+	if (ret) {
+		if (ret != -ENOENT) {
+			LOG_ERR("Call `hio_spool_%s` failed: %d", first ? "peek" : "read_after",
+				ret);
+		}
+
+		return ret;
+	}
+
+	hio_buf_reset(&m_transfer_buf);
+
+	ret = hio_spool_load(*id, &m_transfer_buf);
+
+	/* LittleFS reports corrupt metadata also when one read of the flash went
+	 * wrong: the message is given up only when the next load fails too */
+	if (ret == -EFAULT) {
+		LOG_WRN("Call `hio_spool_load` failed: %d, retrying", ret);
+		ret = hio_spool_load(*id, &m_transfer_buf);
+	}
+
+	switch (ret) {
+	case 0:
+		break;
+
+	case -ENODATA: /* Empty */
+	case -EFAULT:  /* Corrupt (LFS_ERR_CORRUPT) */
+		LOG_ERR("Message %llu unreadable (%d), deleted", (unsigned long long)*id, ret);
+
+		ret = hio_spool_delete(*id);
+		if (ret && ret != -ENOENT) {
+			LOG_ERR("Call `hio_spool_delete` failed: %d", ret);
+		}
+
+		return 1;
+
+	case -EAGAIN:
+		LOG_WRN("Call `hio_spool_load` failed: %d", ret);
+		return ret;
+
+	default:
+		/* -EFBIG: bigger than the transfer buffer, left to the export,
+		 * which streams it; any other error may pass */
+		LOG_WRN("Message %llu skipped: %d", (unsigned long long)*id, ret);
+		return 1;
+	}
+
+	if (!drain_time_left(end, drain_fragments())) {
+		return -ETIMEDOUT;
+	}
+
+	hio_cloud_spool_set_inflight(id);
+
+	return 0;
+}
+
+/* Sends the stored messages, oldest first, in the time left until @p end but
+ * for at most SPOOL_DRAIN_MAX; m_lock must be held. Starts with the cleanup of
+ * drain_start_locked(), also with no time left. Each message is picked, loaded
+ * and marked in flight in one hold of the spool lock, sent without it, then
+ * deleted. The drain stops when the time left is under SPOOL_DRAIN_FRAGMENT_MIN_S
+ * per fragment of the next message, at a transfer error, at a delete error (the
+ * message is marked sent), and when the spool lock stays busy. */
 static void spool_drain(k_timepoint_t end)
 {
-	ARG_UNUSED(end);
+	k_timepoint_t drain_end = sys_timepoint_calc(SPOOL_DRAIN_MAX);
+	hio_spool_id id = 0;
+	int sent = 0;
+	int ret;
 
 #if defined(CONFIG_ZTEST)
 	hio_cloud_test_drain_calls++;
 #endif
+
+	/* The cloud lock is held for at most SPOOL_DRAIN_MAX of the deadline */
+	if (sys_timepoint_cmp(end, drain_end) < 0) {
+		drain_end = end;
+	}
+
+	if (hio_cloud_spool_lock(spool_lock_timeout(drain_end))) {
+		LOG_WRN("Spool lock not acquired, drain stopped");
+		return;
+	}
+
+	ret = drain_start_locked();
+
+	hio_cloud_spool_unlock();
+
+	/* Nothing is loaded without the time for one fragment */
+	for (bool first = true; !ret && drain_time_left(drain_end, 1); first = false) {
+		if (hio_cloud_spool_lock(spool_lock_timeout(drain_end))) {
+			LOG_WRN("Spool lock not acquired, drain stopped");
+			break;
+		}
+
+		ret = drain_load_locked(drain_end, first, &id);
+
+		hio_cloud_spool_unlock();
+
+		if (ret > 0) {
+			ret = 0;
+			continue;
+		}
+
+		if (ret || !spool_finish_transfer(id, send_transfer(drain_end))) {
+			break;
+		}
+
+		sent++;
+	}
+
+	if (sent) {
+		LOG_INF("Drained %d stored message(s)", sent);
+	}
 }
 
 /* With no time left for the transfer: stores the message in m_transfer_buf,
@@ -1111,13 +1339,7 @@ static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb spool_cb, vo
 
 	/* write-ahead: the save waits for the spool lock at most SPOOL_LOCK_TIMEOUT
 	 * and at most until the deadline */
-	k_timepoint_t lock_end = sys_timepoint_calc(SPOOL_LOCK_TIMEOUT);
-
-	if (sys_timepoint_cmp(end, lock_end) < 0) {
-		lock_end = end;
-	}
-
-	int save_ret = spool_store_current(sys_timepoint_timeout(lock_end), true, &id);
+	int save_ret = spool_store_current(spool_lock_timeout(end), true, &id);
 
 	if (sys_timepoint_expired(end)) {
 		/* The spool lock stayed busy until the deadline */
@@ -1131,7 +1353,7 @@ static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb spool_cb, vo
 			return -ETIMEDOUT;
 		}
 
-		spool_finish_current(id, -ETIMEDOUT);
+		spool_finish_transfer(id, -ETIMEDOUT);
 
 		return HIO_CLOUD_SEND_SPOOLED;
 	}
@@ -1139,16 +1361,17 @@ static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb spool_cb, vo
 	ret = send_transfer(end);
 
 	/* Not stored: the result of the transfer. Without the spool lock (-EBUSY)
-	 * or the RTC (-EAGAIN) the spool is left alone. */
+	 * or the RTC (-EAGAIN), or with a sent message not deleted (-EALREADY),
+	 * the spool is left alone. */
 	if (save_ret) {
-		if (!ret && save_ret != -EBUSY && save_ret != -EAGAIN) {
+		if (!ret && save_ret != -EBUSY && save_ret != -EAGAIN && save_ret != -EALREADY) {
 			spool_drain(end);
 		}
 
 		return ret;
 	}
 
-	bool drain = spool_finish_current(id, ret);
+	bool drain = spool_finish_transfer(id, ret);
 
 	if (ret) {
 		return HIO_CLOUD_SEND_SPOOLED;

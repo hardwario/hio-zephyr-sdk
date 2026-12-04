@@ -52,6 +52,20 @@ extern "C" {
  * returns HIO_CLOUD_SEND_SPOOLED when its message is not sent but stored, a
  * negative error when it is neither.
  *
+ * After a send whose message went out, the stored messages go out too, oldest
+ * first, in the rest of the timeout of the send but for at most
+ * CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX (60 s by default), each only with at least
+ * 5 s left per fragment. They do not change the result of the send. The send
+ * holds the cloud lock meanwhile, that is for the transfer of its message plus
+ * up to CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX: a concurrent hio_cloud_send_data_cb()
+ * with a shorter timeout can end in -EAGAIN, its message neither sent nor
+ * stored, and a poll can time out. A stored message that is empty, or corrupt
+ * at two loads, is deleted; one that does not fit the transfer buffer or
+ * cannot be read for another reason stays stored for a later send or an
+ * export. A stored message sent but not deleted is not sent again: each send
+ * retries its delete first, and while it fails, write-ahead sends the message
+ * without the spool, as when its save fails.
+ *
  * The spool refuses messages while the RTC is not set (before 2020-01-01), so
  * the RTC must be set for anything to be stored.
  *
@@ -422,7 +436,10 @@ typedef int (*hio_cloud_data_encode_cb)(zcbor_state_t *zs, void *user_data);
  * A poll (hio_cloud_recv(), also the one of the cloud work queue) holds the
  * cloud lock for up to a minute plus the processing of its downlink, so a
  * @p timeout of a minute or less can end in -EAGAIN while a poll runs, with
- * nothing sent.
+ * nothing sent. With the spool active, another send holds it for the transfer
+ * of its message plus up to CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX of drain (see the
+ * Spool section), so a shorter @p timeout can end in -EAGAIN the same way,
+ * with nothing sent or stored.
  *
  * If encoding fails, nothing is sent. Test the result with ret != 0;
  * positive values are reserved.

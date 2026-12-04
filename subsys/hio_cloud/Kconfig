@@ -163,6 +163,16 @@ config HIO_CLOUD_SPOOL_SEND_TIMEOUT
 	  module: the timeout hio_cloud_send() passes to hio_cloud_send_data()
 	  instead of K_FOREVER while the spool is active.
 
+config HIO_CLOUD_SPOOL_DRAIN_MAX
+	int "Longest drain of the spool after a send [s]"
+	default 60
+	range 10 3600
+	help
+	  After a send whose message went out, the stored messages are sent
+	  in the rest of its timeout, but for at most this long. The send
+	  holds the cloud lock meanwhile, so another send or poll waits up to
+	  the transfer of the current message plus this time.
+
 endif # HIO_CLOUD_SPOOL
 
 config AT_MONITOR_HEAP_SIZE

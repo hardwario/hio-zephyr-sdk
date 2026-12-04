@@ -23,7 +23,7 @@
 #define HDR_LEN      9
 
 #define FAKE_HEAD_LEN      64
-#define FAKE_MAX_UPLINKS   4
+#define FAKE_MAX_UPLINKS   8
 #define FAKE_MAX_DOWNLINKS 4
 
 /* Two-phase test_main(): suites run before and after hio_cloud_init() */
@@ -54,7 +54,11 @@ struct fake {
 	/* Set by the tests */
 	int init_ret;
 	int uplink_ret;
+	int uplink_ret_from;      /* uplink_ret applies from the uplink with this index on */
+	k_timeout_t uplink_delay; /* Each uplink takes this long */
 	bool uplink_has_downlink;
+	uint32_t uplink_downlink_mask; /* Uplinks (by index < 32) announcing a downlink too */
+	size_t fragment_size;          /* Fragment payload of the transport; 0: one fragment */
 	int uplink_block;           /* The next N uplinks wait for fake_release() */
 	bool downlink_hang;         /* Downlinks wait out their timeout and fail with -ETIMEDOUT */
 	k_timeout_t downlink_delay; /* Each downlink takes this long */

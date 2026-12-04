@@ -75,6 +75,7 @@ if(TEST_SPOOL)
 	TEST_SPOOL_INIT_SIZE=${TEST_SPOOL_INIT_SIZE}
 	CONFIG_HIO_CLOUD_SPOOL=1
 	CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT=300
+	CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX=60
 	# For the real hio_cloud_config.c
 	CONFIG_HIO_CLOUD_DEFAULT_ADDR="192.0.2.1"
 	CONFIG_HIO_CLOUD_DEFAULT_ADDR2=""
@@ -92,6 +93,7 @@ if(TEST_SPOOL)
 	${HIO_CLOUD_DIR}/hio_cloud_config.c
 	${HIO_CLOUD_DIR}/hio_cloud_spool.c
 	src/fake_spool.c
+	src/test_spool_drain.c
 	src/test_spool_send.c
 	src/test_spool_state.c
 	src/test_spool_store.c

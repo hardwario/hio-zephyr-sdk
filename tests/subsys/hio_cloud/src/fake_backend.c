@@ -167,6 +167,8 @@ static int fake_uplink(struct hio_buf *buf, bool *has_downlink, k_timeout_t time
 		return err;
 	}
 
+	int idx = g_fake.uplink_count;
+
 	if (g_fake.uplink_count < FAKE_MAX_UPLINKS) {
 		struct fake_uplink *up = &g_fake.uplinks[g_fake.uplink_count];
 
@@ -180,6 +182,10 @@ static int fake_uplink(struct hio_buf *buf, bool *has_downlink, k_timeout_t time
 
 	g_fake.uplink_count++;
 
+	if (!K_TIMEOUT_EQ(g_fake.uplink_delay, K_NO_WAIT)) {
+		k_sleep(g_fake.uplink_delay);
+	}
+
 	if (g_fake.uplink_block > 0) {
 		g_fake.uplink_block--;
 		k_sem_give(&m_uplink_blocked);
@@ -188,9 +194,10 @@ static int fake_uplink(struct hio_buf *buf, bool *has_downlink, k_timeout_t time
 		k_sem_take(&m_gate, K_MINUTES(2));
 	}
 
-	*has_downlink = g_fake.uplink_has_downlink;
+	*has_downlink = g_fake.uplink_has_downlink ||
+			(idx < 32 && (g_fake.uplink_downlink_mask & BIT(idx)));
 
-	return g_fake.uplink_ret;
+	return idx >= g_fake.uplink_ret_from ? g_fake.uplink_ret : 0;
 }
 
 static int fake_downlink(struct hio_buf *buf, bool *has_downlink, k_timeout_t timeout)
@@ -234,11 +241,17 @@ static int fake_downlink(struct hio_buf *buf, bool *has_downlink, k_timeout_t ti
 	return ret;
 }
 
+static int fake_uplink_fragments(size_t len)
+{
+	return g_fake.fragment_size ? DIV_ROUND_UP(len, g_fake.fragment_size) : 1;
+}
+
 const struct hio_cloud_backend hio_cloud_backend_udp_lte = {
 	.init = fake_init,
 	.wait_ready = fake_wait_ready,
 	.uplink = fake_uplink,
 	.downlink = fake_downlink,
+	.uplink_fragments = fake_uplink_fragments,
 };
 
 void settle(void)

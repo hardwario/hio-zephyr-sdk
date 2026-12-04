@@ -226,6 +226,12 @@ static size_t transfer_mode_max_data_size(void)
 	}
 }
 
+/* Number of fragments of an uplink of @p len bytes */
+static int fragment_count(size_t len, size_t max_data_size)
+{
+	return DIV_ROUND_UP(len, max_data_size);
+}
+
 /* Sleep for the backoff, but not past the deadline; false if no time is left
  * after it */
 static bool backoff(k_timeout_t delay, k_timepoint_t end)
@@ -503,11 +509,7 @@ restart:
 		p = hio_buf_get_mem(buf);
 		len = hio_buf_get_used(buf);
 
-		/* calculate number of fragments */
-		fragments = len / max_data_size;
-		if (len % max_data_size) {
-			fragments++;
-		}
+		fragments = fragment_count(len, max_data_size);
 	}
 
 	do {
@@ -831,11 +833,21 @@ static int hio_cloud_transfer_disable(k_timeout_t timeout)
 	return hio_lte_wait_for_disable(timeout);
 }
 
+/* Fragments of an uplink of @p len bytes, as hio_cloud_transfer_uplink()
+ * splits it; 0 without the socket MTU */
+static int transfer_uplink_fragments(size_t len)
+{
+	size_t max_data_size = transfer_mode_max_data_size();
+
+	return max_data_size ? fragment_count(len, max_data_size) : 0;
+}
+
 const struct hio_cloud_backend hio_cloud_backend_udp_lte = {
 	.init = hio_cloud_transfer_init,
 	.wait_ready = hio_cloud_transfer_wait_for_ready,
 	.uplink = hio_cloud_transfer_uplink,
 	.downlink = hio_cloud_transfer_downlink,
+	.uplink_fragments = transfer_uplink_fragments,
 	.set_psk = hio_cloud_transfer_set_psk,
 	.get_metrics = hio_cloud_transfer_get_metrics,
 	.reset_metrics = hio_cloud_transfer_reset_metrics,

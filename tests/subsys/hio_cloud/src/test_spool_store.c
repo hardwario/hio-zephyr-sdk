@@ -295,8 +295,8 @@ ZTEST(hio_cloud_spool_store, test_wa_sent_saved_then_deleted)
 	zassert_ok(helper_join(0, K_SECONDS(1), &ret));
 	zassert_ok(ret);
 
-	/* Deleted after it, then the spool is drained */
-	zassert_str_equal(g_fake_spool.log, "SD");
+	/* Deleted after it, then the spool is drained (empty) */
+	zassert_str_equal(g_fake_spool.log, "SDP");
 	zassert_equal(fake_spool_stored(), 0);
 	zassert_equal(g_fake.uplink_count, 1);
 	assert_data_msg(0, g_payload, sizeof(g_payload));
@@ -328,7 +328,7 @@ ZTEST(hio_cloud_spool_store, test_wa_save_error_still_sends)
 	zassert_ok(hio_cloud_send_data(g_payload, sizeof(g_payload), K_SECONDS(10)));
 	zassert_equal(g_fake.uplink_count, 1);
 	assert_data_msg(0, g_payload, sizeof(g_payload));
-	zassert_str_equal(g_fake_spool.log, "S");
+	zassert_str_equal(g_fake_spool.log, "SP");
 	zassert_equal(fake_spool_stored(), 0);
 	assert_no_inflight();
 	/* A failed save does not stop the drain */
@@ -466,7 +466,7 @@ ZTEST(hio_cloud_spool_store, test_wa_cb_sent_saved_then_deleted)
 	zassert_equal(calls, 1);
 	zassert_equal(g_fake.uplink_count, 1);
 	assert_data_msg(0, m_cb_payload, sizeof(m_cb_payload));
-	zassert_str_equal(g_fake_spool.log, "SD");
+	zassert_str_equal(g_fake_spool.log, "SDP");
 	zassert_equal(fake_spool_stored(), 0);
 	assert_no_inflight();
 	assert_drained(1);
@@ -475,12 +475,14 @@ ZTEST(hio_cloud_spool_store, test_wa_cb_sent_saved_then_deleted)
 ZTEST(hio_cloud_spool_store, test_wa_delete_enoent_counts_as_deleted)
 {
 	set_mode(HIO_CLOUD_SPOOL_MODE_WRITE_AHEAD);
-	/* E.g. dropped by a save of another thread (drop-oldest) */
+	/* E.g. dropped by a save of another thread (drop-oldest), which leaves
+	 * the spool empty; the fake keeps it, so the drain is told so */
 	fake_spool_fail_next(FAKE_SPOOL_DELETE, -ENOENT);
+	fake_spool_fail_next(FAKE_SPOOL_PEEK, -ENOENT);
 
 	zassert_ok(hio_cloud_send_data(g_payload, sizeof(g_payload), K_SECONDS(10)));
 	zassert_equal(g_fake.uplink_count, 1);
-	zassert_str_equal(g_fake_spool.log, "SD");
+	zassert_str_equal(g_fake_spool.log, "SDP");
 	assert_no_inflight();
 	zassert_false(get_sent(NULL));
 	assert_drained(1);
@@ -524,12 +526,13 @@ ZTEST(hio_cloud_spool_store, test_wa_send_data_deadline_after_lock)
 	zassert_ok(ret);
 	zassert_ok(helper_join(1, K_SECONDS(2), &ret));
 
-	/* The second second counts from the cloud lock, not from the call */
+	/* The second second counts from the cloud lock, not from the call; it
+	 * is too short for the drain */
 	zassert_ok(ret);
 	zassert_equal(g_fake.uplink_count, 2);
 	assert_data_msg(1, g_payload, sizeof(g_payload));
 	assert_timeout_in_ms(1, 990, 1000);
-	zassert_str_equal(g_fake_spool.log, "SDSD");
+	zassert_str_equal(g_fake_spool.log, "SDPSD");
 	zassert_equal(fake_spool_stored(), 0);
 }
 
@@ -670,10 +673,12 @@ ZTEST(hio_cloud_spool_store, test_cleanup_lock_timeout_leaves_item)
 
 	assert_drained(0);
 
+	/* The drain of the next send sends it again (the accepted duplicate) */
 	zassert_ok(hio_cloud_send_data(g_payload2, sizeof(g_payload2), K_SECONDS(10)));
 	assert_no_inflight();
-	zassert_equal(fake_spool_stored(), 1);
-	assert_stored(0, g_payload, sizeof(g_payload));
+	zassert_equal(g_fake.uplink_count, 3);
+	assert_data_msg(2, g_payload, sizeof(g_payload));
+	zassert_equal(fake_spool_stored(), 0);
 	assert_drained(1);
 }
 

@@ -59,6 +59,10 @@ struct fake_spool {
 	/* Called at the end of each save, in the saving thread and outside the
 	 * mutex of the fake (e.g. to sleep while the caller holds its locks) */
 	void (*save_hook)(void);
+	/* Called at the start of each load and delete with its identifier, in the
+	 * calling thread and outside the mutex of the fake (it may sleep); a
+	 * nonzero return fails the call with it, changing nothing */
+	int (*id_hook)(enum fake_spool_fn fn, hio_spool_id id);
 
 	/* Recorded: calls of each function, also the failed ones */
 	int calls[FAKE_SPOOL_FN_COUNT];

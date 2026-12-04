@@ -359,11 +359,25 @@ static int load_locked(struct slot *s, struct hio_buf *buf)
 	return 0;
 }
 
+/* The error of g_fake_spool.id_hook for @p fn on @p id, 0 without one */
+static int id_hook(enum fake_spool_fn fn, hio_spool_id id)
+{
+	int (*hook)(enum fake_spool_fn fn, hio_spool_id id) = g_fake_spool.id_hook;
+
+	return hook ? hook(fn, id) : 0;
+}
+
 int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
 {
+	int err = id_hook(FAKE_SPOOL_LOAD, id);
+
 	k_mutex_lock(&m_lock, K_FOREVER);
 
 	int ret = enter(FAKE_SPOOL_LOAD);
+
+	if (!ret) {
+		ret = err;
+	}
 
 	if (!ret) {
 		struct slot *s = find(id);
@@ -430,9 +444,15 @@ int hio_spool_pop(struct hio_buf *buf, hio_spool_id *id)
 
 int hio_spool_delete(hio_spool_id id)
 {
+	int err = id_hook(FAKE_SPOOL_DELETE, id);
+
 	k_mutex_lock(&m_lock, K_FOREVER);
 
 	int ret = enter(FAKE_SPOOL_DELETE);
+
+	if (!ret) {
+		ret = err;
+	}
 
 	if (!ret) {
 		struct slot *s = find(id);

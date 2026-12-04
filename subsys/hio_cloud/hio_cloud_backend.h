@@ -44,6 +44,9 @@ struct hio_cloud_backend {
 	int (*uplink)(struct hio_buf *buf, bool *has_downlink, k_timeout_t timeout);
 	/* Fetch the whole downlink buffer. */
 	int (*downlink)(struct hio_buf *buf, bool *has_downlink, k_timeout_t timeout);
+	/* Number of fragments an uplink of @p len bytes is split into; 0 when not
+	 * known (e.g. no socket MTU). Optional: NULL. */
+	int (*uplink_fragments)(size_t len);
 	int (*set_psk)(const char *psk_hex);
 	int (*get_metrics)(struct hio_cloud_transfer_metrics *metrics);
 	int (*reset_metrics)(void);
