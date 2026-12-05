@@ -99,6 +99,17 @@ config HIO_LTE_SCAN_AUTO_EVERY
 		Scan on every N-th non-zero attach retry delay, starting with the
 		first one.
 
+config HIO_LTE_TEST_OUTAGE
+	bool "HIO_LTE_TEST_OUTAGE"
+	default n
+	depends on SHELL
+	help
+		Development and tests only. 'lte test outage on|off' simulates a
+		loss of the LTE network while the modem stays registered: while
+		on, a registration the modem reports is taken as searching
+		(+CEREG: 2) and no data leaves, a send waits for its timeout.
+		Off reconnects. Not persisted.
+
 config HEAP_MEM_POOL_SIZE
 	int "HEAP_MEM_POOL_SIZE"
 	default 8192

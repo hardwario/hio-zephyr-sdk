@@ -19,6 +19,11 @@ zephyr_get(HIO_LTE_NCELLMEAS)
 if(HIO_LTE_NCELLMEAS)
   add_compile_definitions(CONFIG_HIO_LTE_NCELLMEAS=1)
 endif()
+# 'lte test outage', a development option.
+zephyr_get(HIO_LTE_TEST_OUTAGE)
+if(HIO_LTE_TEST_OUTAGE)
+  add_compile_definitions(CONFIG_HIO_LTE_TEST_OUTAGE=1)
+endif()
 
 set(HIO_LTE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../subsys/hio_lte)
 
@@ -44,3 +49,6 @@ target_sources(app PRIVATE src/test_no_psm.c)
 target_sources(app PRIVATE src/test_ncellmeas.c)
 target_sources(app PRIVATE src/test_shell.c)
 target_sources(app PRIVATE src/test_txn_abort.c)
+if(HIO_LTE_TEST_OUTAGE)
+  target_sources(app PRIVATE src/test_outage.c)
+endif()

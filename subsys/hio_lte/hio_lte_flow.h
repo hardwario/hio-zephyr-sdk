@@ -54,6 +54,15 @@ struct hio_lte_attach_timeout {
 
 typedef void (*HIO_LTE_FSM_EVENT_delegate_cb)(enum hio_lte_fsm_event event);
 
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+/* Of the FSM (hio_lte.c), for 'lte test outage'. On: the FSM sees the network
+ * lost while the modem stays registered, no data leaves. Off: reconnect. On
+ * while on and off while off do nothing. On gives -ENOTSUP in test mode and
+ * -ENODEV with LTE disabled. */
+int hio_lte_test_outage(bool on);
+bool hio_lte_test_outage_is_on(void);
+#endif
+
 int hio_lte_flow_init(HIO_LTE_FSM_EVENT_delegate_cb cb);
 int hio_lte_flow_start(void);
 int hio_lte_flow_stop(void);

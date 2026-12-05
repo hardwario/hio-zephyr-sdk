@@ -1083,6 +1083,52 @@ int cmd_test_modemtrace(const struct shell *shell, size_t argc, char **argv)
 	return 0;
 }
 
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+static int cmd_test_outage(const struct shell *shell, size_t argc, char **argv)
+{
+	int ret;
+
+	if (argc == 1) {
+		shell_print(shell, "%s", hio_lte_test_outage_is_on() ? "on" : "off");
+		return 0;
+	}
+
+	bool on;
+
+	if (!strcmp(argv[1], "on")) {
+		on = true;
+	} else if (!strcmp(argv[1], "off")) {
+		on = false;
+	} else {
+		shell_error(shell, "invalid argument: %s", argv[1]);
+		shell_help(shell);
+		return -EINVAL;
+	}
+
+	if (on && g_hio_lte_config.test) {
+		shell_error(shell, "not supported in test mode");
+		return -ENOEXEC;
+	}
+
+	ret = hio_lte_test_outage(on);
+	if (ret == -ENODEV) {
+		shell_error(shell, "LTE is disabled");
+		return ret;
+	} else if (ret) {
+		LOG_ERR("Call `hio_lte_test_outage` failed: %d", ret);
+		shell_error(shell, "command failed");
+		return ret;
+	}
+
+	shell_info(shell, "command succeeded");
+
+	return 0;
+}
+#else
+/* An empty entry for SHELL_COND_CMD_ARG, ignored by the shell. */
+#define cmd_test_outage NULL
+#endif
+
 static int cmd_reconnect(const struct shell *shell, size_t argc, char **argv)
 {
 	int ret;
@@ -1345,6 +1391,11 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(modemtrace, NULL,
 	              "Set modem trace level (format: <0-5>).",
 	              cmd_test_modemtrace, 2, 0),
+
+	SHELL_COND_CMD_ARG(CONFIG_HIO_LTE_TEST_OUTAGE, outage, NULL,
+	                   "Simulate a loss of the network, not in test mode "
+	                   "(format: [on|off]). Off reconnects.",
+	                   cmd_test_outage, 1, 1),
 
 	SHELL_SUBCMD_SET_END
 );

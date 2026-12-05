@@ -109,6 +109,9 @@ static K_EVENT_DEFINE(m_states_event);
 #define FLAG_NCELLMEAS_NOW   9
 /* Set by hio_lte_reconnect(): a flag, not an event a full queue could drop. */
 #define FLAG_RECONNECT       10
+/* With FLAG_RECONNECT, the end of the test outage: the transaction it held is
+ * sent after the reconnect, not failed by it. */
+#define FLAG_OUTAGE_END      11
 atomic_t m_flag = ATOMIC_INIT(0);
 
 /* Safety net if a scan step never completes; the scan itself has no timeout. */
@@ -455,8 +458,36 @@ static bool timer_due(void)
 	return sys_timepoint_expired(m_timer_end);
 }
 
+/* 'lte test outage' is on: the FSM is to see the network lost. */
+static bool test_outage(void)
+{
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+	return hio_lte_state_get_test_outage();
+#else
+	return false;
+#endif
+}
+
+/* The check of the registration (and of the socket) before a send. Under the
+ * test outage the modem is searching, as after a "+CEREG: 2". */
+static int flow_check(void)
+{
+	if (test_outage()) {
+		LOG_WRN("Test outage: not registered");
+		return -ENETUNREACH;
+	}
+
+	return hio_lte_flow_check();
+}
+
 static void delegate_event(enum hio_lte_fsm_event event)
 {
+	/* Under the test outage the modem's registration reads as a search. */
+	if (event == HIO_LTE_FSM_EVENT_REGISTERED && test_outage()) {
+		LOG_WRN("Test outage: registration taken as searching");
+		event = HIO_LTE_FSM_EVENT_DEREGISTERED;
+	}
+
 	if (event == HIO_LTE_FSM_EVENT_CSCON_1) {
 		atomic_set_bit(&m_flag, FLAG_CSCON);
 		m_start_cscon1 = k_uptime_get_32();
@@ -688,6 +719,56 @@ int hio_lte_reconnect(void)
 
 	return 0;
 }
+
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+/* Only delegates: the FSM thread acts on the event or the reconnect. */
+int hio_lte_test_outage(bool on)
+{
+	if (on && g_hio_lte_config.test) {
+		LOG_WRN("LTE Test mode enabled");
+		return -ENOTSUP;
+	}
+
+	k_mutex_lock(&m_state_lock, K_FOREVER);
+	enum fsm_state current = m_state;
+	k_mutex_unlock(&m_state_lock);
+
+	if (on && current == FSM_STATE_DISABLED) {
+		LOG_WRN("Cannot start the test outage, LTE is disabled");
+		return -ENODEV;
+	}
+
+	if (!hio_lte_state_set_test_outage(on)) {
+		return 0;
+	}
+
+	if (on) {
+		LOG_WRN("Test outage on: the network is hidden, no data is sent");
+		/* The "+CEREG: 2" of a network lost. */
+		delegate_event(HIO_LTE_FSM_EVENT_DEREGISTERED);
+		return 0;
+	}
+
+	LOG_WRN("Test outage off");
+
+	/* Nothing to reconnect: the next enable starts afresh. */
+	if (g_hio_lte_config.test || current == FSM_STATE_DISABLED) {
+		return 0;
+	}
+
+	/* The registration the outage hid is not reported again. */
+	atomic_set_bit(&m_flag, FLAG_OUTAGE_END);
+	atomic_set_bit(&m_flag, FLAG_RECONNECT);
+	k_work_submit_to_queue(&m_work_q, &m_event_dispatch_work);
+
+	return 0;
+}
+
+bool hio_lte_test_outage_is_on(void)
+{
+	return test_outage();
+}
+#endif
 
 int hio_lte_disable(void)
 {
@@ -1069,14 +1150,18 @@ static void abort_pending_send_recv(int result)
 	txn_end(result, false, false);
 }
 
-/* Of the disabled state, and of a reconnect, which does not pass through it. */
-static void shut_down(void)
+/* Of the disabled state, and of a reconnect, which does not pass through it.
+ * keep_txn: the reconnect at the end of the test outage, after which the
+ * transaction the outage held is sent. */
+static void shut_down(bool keep_txn)
 {
 	int ret;
 
 	/* The modem is being shut down, so any pending transaction can no longer
 	 * complete. */
-	abort_pending_send_recv(-ENOTCONN);
+	if (!keep_txn) {
+		abort_pending_send_recv(-ENOTCONN);
+	}
 
 	hio_lte_state_set_radio_off(false);
 
@@ -1105,7 +1190,7 @@ static void shut_down(void)
 
 static int on_enter_disabled(void)
 {
-	shut_down();
+	shut_down(false);
 
 	/* Signal callers blocked in hio_lte_disable() that DISABLED is reached. */
 	k_event_post(&m_states_event, DISABLED_BIT);
@@ -1191,6 +1276,9 @@ static void drop_session_events(void)
  * reconnect is handled after it. */
 static void reconnect(void)
 {
+	bool outage_end = IS_ENABLED(CONFIG_HIO_LTE_TEST_OUTAGE) &&
+			  atomic_test_and_clear_bit(&m_flag, FLAG_OUTAGE_END);
+
 	LOG_INF("reconnect, state: %s", fsm_state_str(m_state));
 
 	/* Disabled since the request: stay so. */
@@ -1210,7 +1298,7 @@ static void reconnect(void)
 		return;
 	}
 
-	shut_down();
+	shut_down(outage_end);
 	/* After the stop, so that the URCs of the modem going down go too. */
 	drop_session_events();
 	reset_for_start();
@@ -1248,7 +1336,7 @@ static int on_enter_error(void)
 	/* A scan left for ERROR does not return to its retry delay. */
 	m_retry_resume = false;
 
-	int ret = hio_lte_flow_check();
+	int ret = flow_check();
 	if (ret == 0) {
 		m_error_ctx.flow_check_failures = 0;
 
@@ -1706,8 +1794,34 @@ static int reopen_socket_on_reconfig(void)
 	return 0;
 }
 
+/* Under the test outage ready and sleep take a send or the loss of the network
+ * to attach, also with the radio off, which they otherwise switch on only for a
+ * send. A transaction stays for the next registration. */
+static int outage_attach(void)
+{
+	if (atomic_test_bit(&m_flag, FLAG_CFUN4)) {
+		int ret = hio_lte_flow_cfun(1);
+		if (ret < 0) {
+			LOG_ERR("Call `hio_lte_flow_cfun` failed: %d", ret);
+			return ret;
+		}
+		atomic_clear_bit(&m_flag, FLAG_CFUN4);
+	}
+
+	transition_state(FSM_STATE_ATTACH);
+
+	return 0;
+}
+
 static int on_enter_ready(void)
 {
+	/* Under the test outage: the loss of the network a state ignored (the
+	 * measurement) is due here. */
+	if (test_outage()) {
+		delegate_event(HIO_LTE_FSM_EVENT_DEREGISTERED);
+		return 0;
+	}
+
 	/* Only poke: the flag is consumed (test-and-clear) by the event handler,
 	 * so the reopen runs from the event context like every other transition,
 	 * not reentrantly from inside entering_state(). Test without clearing so
@@ -1746,17 +1860,24 @@ static int ready_event_handler(enum hio_lte_fsm_event event)
 		}
 		break;
 	case HIO_LTE_FSM_EVENT_SEND:
+		/* Not to the check: its failure would end the transaction. */
+		if (test_outage()) {
+			return outage_attach();
+		}
 		if (atomic_test_bit(&m_flag, FLAG_CFUN4)) {
 			return 0; /* ignore SEND event */
 		}
 		stop_timer();
-		int ret = hio_lte_flow_check();
+		int ret = flow_check();
 		if (ret < 0) {
 			return ret;
 		}
 		transition_state(FSM_STATE_SEND);
 		break;
 	case HIO_LTE_FSM_EVENT_DEREGISTERED:
+		if (test_outage()) {
+			return outage_attach();
+		}
 		if (atomic_test_bit(&m_flag, FLAG_CFUN4)) {
 			return 0; /* ignore DEREGISTERED event */
 		}
@@ -1847,6 +1968,11 @@ static int sleep_event_handler(enum hio_lte_fsm_event event)
 	switch (event) {
 	case HIO_LTE_FSM_EVENT_SCAN:
 		return begin_scan(false);
+	case HIO_LTE_FSM_EVENT_DEREGISTERED:
+		if (test_outage()) {
+			return outage_attach();
+		}
+		break;
 	case HIO_LTE_FSM_EVENT_NCELLMEAS_REQ:
 		if (!ncellmeas_now()) {
 			break;
@@ -1893,6 +2019,15 @@ static int on_enter_send(void)
 {
 	int ret;
 	k_timepoint_t end;
+
+	/* No data leaves under the test outage, whatever state sent the FSM
+	 * here: as after a "+CEREG: 2", the transaction waits for the next
+	 * registration (or for its deadline). */
+	if (test_outage()) {
+		LOG_WRN("Test outage: send held");
+		delegate_event(HIO_LTE_FSM_EVENT_DEREGISTERED);
+		return 0;
+	}
 
 	if (!txn_take(&end)) {
 		delegate_event(HIO_LTE_FSM_EVENT_READY);

@@ -50,6 +50,14 @@ void hio_lte_state_set_radio_off(bool off);
 /* The registration kept while the radio was off ends as not registered. */
 void hio_lte_state_forget_registration(void);
 
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+/* 'lte test outage': while on, a registration stored or added to the history
+ * is kept as searching, and on turns the one stored into a search, as a
+ * "+CEREG: 2". Returns false if it was so already. */
+bool hio_lte_state_set_test_outage(bool on);
+bool hio_lte_state_get_test_outage(void);
+#endif
+
 int hio_lte_state_get_rai_param(struct hio_lte_rai_param *param);
 void hio_lte_state_set_rai_param(const struct hio_lte_rai_param *param);
 

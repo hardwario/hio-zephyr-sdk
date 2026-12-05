@@ -176,11 +176,16 @@ int hio_lte_flow_sim_fplmn(void)
 /* The time the socket open takes. */
 uint32_t fake_flow_open_ms;
 
+/* Socket opens (the DTLS handshake goes out). */
+atomic_t fake_flow_open_count = ATOMIC_INIT(0);
+
 int hio_lte_flow_open_socket(const struct hio_lte_socket_config *socket_config,
 			     bool load_dtls_session)
 {
 	ARG_UNUSED(socket_config);
 	ARG_UNUSED(load_dtls_session);
+
+	atomic_inc(&fake_flow_open_count);
 
 	if (fake_flow_open_ms) {
 		k_sleep(K_MSEC(fake_flow_open_ms));

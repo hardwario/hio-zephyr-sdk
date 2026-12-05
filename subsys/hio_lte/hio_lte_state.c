@@ -37,6 +37,24 @@ static bool m_last_reject_valid;
 static bool m_radio_off;
 static int m_dtls_ciphersuite_used = 0;
 
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+/* Set under m_lock: a registration stored meanwhile is hidden either here or
+ * by the start of the outage. */
+static atomic_t m_test_outage;
+#endif
+
+/* Under m_lock: the test outage keeps a registration as a search. */
+static bool test_outage_hides(int stat)
+{
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+	return atomic_get(&m_test_outage) && (stat == HIO_LTE_CEREG_PARAM_STAT_REGISTERED_HOME ||
+					      stat == HIO_LTE_CEREG_PARAM_STAT_REGISTERED_ROAMING);
+#else
+	ARG_UNUSED(stat);
+	return false;
+#endif
+}
+
 int hio_lte_state_get_imei(uint64_t *imei)
 {
 	if (!imei) {
@@ -229,6 +247,9 @@ void hio_lte_state_set_cereg_param(const struct hio_lte_cereg_param *param)
 	/* The "+CEREG: 0" of our own CFUN=4 says nothing about the network. */
 	if (registered || !m_radio_off) {
 		memcpy(&m_cereg_param, param, sizeof(m_cereg_param));
+		if (test_outage_hides(m_cereg_param.stat)) {
+			m_cereg_param.stat = HIO_LTE_CEREG_PARAM_STAT_SEARCHING;
+		}
 	}
 
 	k_mutex_unlock(&m_lock);
@@ -247,6 +268,30 @@ void hio_lte_state_forget_registration(void)
 	m_cereg_param.stat = HIO_LTE_CEREG_PARAM_STAT_NOT_REGISTERED;
 	k_mutex_unlock(&m_lock);
 }
+
+#if defined(CONFIG_HIO_LTE_TEST_OUTAGE)
+bool hio_lte_state_set_test_outage(bool on)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	bool changed = atomic_set(&m_test_outage, on) != on;
+
+	/* As a "+CEREG: 2" on the cell of the registration. Recursive lock. */
+	if (changed && test_outage_hides(m_cereg_param.stat)) {
+		m_cereg_param.stat = HIO_LTE_CEREG_PARAM_STAT_SEARCHING;
+		hio_lte_state_add_cereg_event(&m_cereg_param);
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return changed;
+}
+
+bool hio_lte_state_get_test_outage(void)
+{
+	return atomic_get(&m_test_outage);
+}
+#endif
 
 int hio_lte_state_get_rai_param(struct hio_lte_rai_param *param)
 {
@@ -314,6 +359,10 @@ void hio_lte_state_add_cereg_event(const struct hio_lte_cereg_param *param)
 	};
 
 	k_mutex_lock(&m_lock, K_FOREVER);
+
+	if (test_outage_hides(event.stat)) {
+		event.stat = HIO_LTE_CEREG_PARAM_STAT_SEARCHING;
+	}
 
 	if (m_rai_param.valid) {
 		event.plmn = m_rai_param.plmn;

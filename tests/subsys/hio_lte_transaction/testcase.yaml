@@ -13,3 +13,12 @@ tests:
     integration_platforms:
       - native_sim
     tags: hio sysbuild
+  # CONFIG_HIO_LTE_TEST_OUTAGE=y: 'lte test outage', and the other suites
+  # with the option on but no outage.
+  hio_lte.transaction.outage:
+    sysbuild: true
+    extra_args: HIO_LTE_TEST_OUTAGE=1
+    platform_allow: native_sim
+    integration_platforms:
+      - native_sim
+    tags: hio sysbuild
