@@ -111,12 +111,13 @@ static int lock_transfer_buf(k_timeout_t timeout)
 }
 
 /* The spool takes the data messages: CONFIG_HIO_CLOUD_SPOOL and its `size`
- * config item above 0. A send decides it once, before the cloud lock, so that
- * a change of `size` while it waits does not change its path. */
+ * config item not 0 (-1 = as many as fit). A send decides it once, before the
+ * cloud lock, so that a change of `size` while it waits does not change its
+ * path. */
 static bool spool_active(void)
 {
 #if defined(CONFIG_HIO_CLOUD_SPOOL)
-	return hio_spool_get_size() > 0;
+	return hio_spool_get_size() != 0;
 #else
 	return false;
 #endif

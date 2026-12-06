@@ -31,9 +31,19 @@ config HIO_SPOOL_LITTLEFS_DIR
 config HIO_SPOOL_DEFAULT_SIZE
 	int "Default maximum number of stored messages"
 	default 10
-	range 0 100
+	range 0 10000
 	help
-	  Default of the `size` config item; 0 disables the spool.
+	  Default of the `size` config item; 0 disables the spool. The item
+	  also takes -1 at runtime (as many messages as the storage holds), not
+	  as the default.
+
+	  With the LittleFS backend the build fails when this many messages of
+	  one block each, with the metadata of LittleFS, do not fit the
+	  partition of the zephyr,fstab,littlefs node: lower it, enlarge the
+	  partition or use smaller blocks (with SPI NOR flash
+	  CONFIG_SPI_NOR_FLASH_LAYOUT_PAGE_SIZE). The check is skipped when the
+	  devicetree has no such node or several, or when the block size is not
+	  known at build time.
 
 choice HIO_SPOOL_DEFAULT_ON_FULL
 	prompt "Default policy when the spool is full"

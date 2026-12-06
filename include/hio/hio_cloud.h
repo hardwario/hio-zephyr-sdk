@@ -34,10 +34,11 @@ extern "C" {
 /*
  * Spool (CONFIG_HIO_CLOUD_SPOOL)
  *
- * While the `size` item of the `spool` config module is above 0, the data
- * messages of hio_cloud_send_data(), hio_cloud_send(), hio_cloud_send_data_cb()
- * and hio_cloud_send_data_cb_spool_cb() go through the spool (hio_spool), as
- * the `spool-mode` item of the `cloud` config module says:
+ * While the `size` item of the `spool` config module is not 0 (-1: as many
+ * messages as the storage holds), the data messages of hio_cloud_send_data(),
+ * hio_cloud_send(), hio_cloud_send_data_cb() and
+ * hio_cloud_send_data_cb_spool_cb() go through the spool (hio_spool), as the
+ * `spool-mode` item of the `cloud` config module says:
  *
  * - write-ahead: a message is stored before its transfer and deleted once
  *   sent. A message that cannot be stored (also when the RTC is not set) is
@@ -233,7 +234,7 @@ int hio_cloud_poll_immediately(void);
  * queue, not by this call.
  *
  * With CONFIG_HIO_CLOUD_SPOOL and the spool active (the `size` item of the
- * `spool` config module above 0), the send makes the spool calls in the
+ * `spool` config module not 0), the send makes the spool calls in the
  * calling thread: its stack must hold hio_spool_save() (about 3.6 KiB on an
  * nRF9151 build, see hio_spool.h) on top of the frames of the caller and of
  * this function. A send from the callback of hio_cloud_set_callback() runs on
@@ -266,7 +267,7 @@ int hio_cloud_send_data(const void *buf, size_t len, k_timeout_t timeout);
  *        K_FOREVER.
  *
  * While the spool is active (CONFIG_HIO_CLOUD_SPOOL and the `size` item of
- * the `spool` config module above 0), the timeout is the `spool-send-timeout`
+ * the `spool` config module not 0), the timeout is the `spool-send-timeout`
  * item of the `cloud` config module instead (default
  * CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT, 300 s), as K_FOREVER is refused then.
  *
@@ -468,7 +469,7 @@ typedef int (*hio_cloud_data_encode_cb)(zcbor_state_t *zs, void *user_data);
  * positive values are reserved.
  *
  * With CONFIG_HIO_CLOUD_SPOOL and the spool active (the `size` item of the
- * `spool` config module above 0), K_FOREVER is refused and the send makes the
+ * `spool` config module not 0), K_FOREVER is refused and the send makes the
  * spool calls in the calling thread after @p cb returned: on top of the frames
  * of the caller and of this function, its stack must hold hio_spool_save()
  * (about 3.6 KiB on an nRF9151 build, see hio_spool.h) as well as the

@@ -245,7 +245,7 @@ static int save_locked(const void *buf, size_t len, hio_spool_id *id)
 		return -EINVAL;
 	}
 
-	if (g_fake_spool.size <= 0) {
+	if (!g_fake_spool.size) {
 		return -ENOSPC;
 	}
 
@@ -253,8 +253,8 @@ static int save_locked(const void *buf, size_t len, hio_spool_id *id)
 		return -EAGAIN;
 	}
 
-	/* The spool holds `size` messages */
-	while (stored() >= g_fake_spool.size) {
+	/* The spool holds `size` messages; -1: no count limit, only the storage */
+	while (g_fake_spool.size > 0 && stored() >= g_fake_spool.size) {
 		if (g_fake_spool.drop_new || drop_oldest()) {
 			return -ENOSPC;
 		}

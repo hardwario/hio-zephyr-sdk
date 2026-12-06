@@ -91,6 +91,14 @@ ZTEST(hio_cloud_atci, test_query)
 	at_expect("AT$SPOOL?", "$SPOOL: 3,10\r\nOK\r\n");
 }
 
+ZTEST(hio_cloud_atci, test_query_size_unlimited)
+{
+	g_stub.count = 3;
+	g_stub.size = -1;
+
+	at_expect("AT$SPOOL?", "$SPOOL: 3,-1\r\nOK\r\n");
+}
+
 ZTEST(hio_cloud_atci, test_query_error_numeric)
 {
 	g_stub.count_ret = -EIO;

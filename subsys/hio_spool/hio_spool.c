@@ -255,7 +255,7 @@ static int save(const void *buf, size_t len, hio_spool_id *id)
 	int size = g_hio_spool_config.size;
 	enum hio_spool_on_full on_full = g_hio_spool_config.on_full;
 
-	if (size <= 0) {
+	if (!size) {
 		LOG_DBG("Spool is disabled (size is 0)");
 		return -ENOSPC;
 	}
@@ -280,14 +280,18 @@ static int save(const void *buf, size_t len, hio_spool_id *id)
 		return ret;
 	}
 
-	if (m_cache.count >= size && on_full == HIO_SPOOL_ON_FULL_DROP_NEW) {
+	/* Size -1 (any negative): no count limit, only the storage limits the
+	 * spool (below) */
+	bool limited = size > 0;
+
+	if (limited && m_cache.count >= size && on_full == HIO_SPOOL_ON_FULL_DROP_NEW) {
 		LOG_WRN("Spool full - message refused");
 		return -ENOSPC;
 	}
 
 	/* Spool full - drop the oldest message(s) to make room for the newest
 	 * (more than one only after the size was lowered) */
-	while (m_cache.count >= size) {
+	while (limited && m_cache.count >= size) {
 		hio_spool_id dropped;
 		ret = drop_oldest(&dropped);
 		if (ret) {

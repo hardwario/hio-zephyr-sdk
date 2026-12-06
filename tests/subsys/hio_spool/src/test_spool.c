@@ -11,6 +11,7 @@
 
 #include "hio_spool_backend.h"
 #include "hio_spool_config.h"
+#include "hio_spool_littlefs.h"
 
 /* HIO includes */
 #include <hio/hio_buf.h>
@@ -632,8 +633,11 @@ ZTEST(hio_spool, test_id_after_2038)
 ZTEST(hio_spool, test_get_size)
 {
 	g_hio_spool_config.size = 37;
-
 	zassert_equal(hio_spool_get_size(), 37);
+
+	/* As many as fit */
+	g_hio_spool_config.size = -1;
+	zassert_equal(hio_spool_get_size(), -1);
 }
 
 static const struct hio_config_item *find_item(const struct hio_config *module, const char *name)
@@ -666,8 +670,9 @@ ZTEST(hio_spool, test_config_items)
 	zassert_equal(item->type, HIO_CONFIG_TYPE_INT);
 	zassert_equal_ptr(item->variable,
 			  (uint8_t *)module->interim + offsetof(struct hio_spool_config, size));
-	zassert_equal(item->min, 0);
-	zassert_equal(item->max, 100);
+	/* -1 = as many as fit, 0 = disabled */
+	zassert_equal(item->min, -1);
+	zassert_equal(item->max, 10000);
 	zassert_equal(item->default_int, TEST_DEFAULTS ? 5 : 10);
 
 	item = find_item(module, "on-full");
@@ -1048,8 +1053,7 @@ ZTEST(hio_spool, test_full_drop_new)
 #if BLOCK64K
 /* Messages of BIG_LEN bytes that fit the empty test file system (measured) */
 #define FS_FULL_BIG_COUNT 110
-/* The size of a spool that fills the file system: above the range of the
- * `size` item (100), as these blocks take more messages */
+/* A count limit above what fits, so that the file system fills first */
 #define FS_FULL_SIZE      200
 /* A message that takes four blocks */
 #define FOUR_BLOCK_LEN    200000
@@ -1068,14 +1072,16 @@ static int save_four_blocks(int idx, hio_spool_id *id)
 	return hio_spool_save(m_huge, FOUR_BLOCK_LEN, id);
 }
 
-ZTEST(hio_spool, test_fs_full_drops_oldest)
+/* The file system fills before the spool holds `size` messages (-1: no count
+ * limit at all) */
+static void fs_full_drops_oldest(int size)
 {
 	hio_spool_id ids[FS_FULL_BIG_COUNT + 15];
 	struct hio_buf buf;
 	int prev = 0;
 	bool full = false;
 
-	g_hio_spool_config.size = FS_FULL_SIZE;
+	g_hio_spool_config.size = size;
 
 	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
 		zassert_ok(save_big(BIG_LEN, i, &ids[i]), "save %d", i);
@@ -1103,13 +1109,23 @@ ZTEST(hio_spool, test_fs_full_drops_oldest)
 	zassert_mem_equal(m_big_load, m_big, BIG_LEN);
 }
 
-ZTEST(hio_spool, test_fs_full_drop_new_enospc)
+ZTEST(hio_spool, test_fs_full_drops_oldest)
+{
+	fs_full_drops_oldest(FS_FULL_SIZE);
+}
+
+ZTEST(hio_spool, test_unlimited_fs_full_drops_oldest)
+{
+	fs_full_drops_oldest(-1);
+}
+
+static void fs_full_drop_new_enospc(int size)
 {
 	hio_spool_id first;
 	int saved = 0;
 	int ret;
 
-	g_hio_spool_config.size = FS_FULL_SIZE;
+	g_hio_spool_config.size = size;
 	g_hio_spool_config.on_full = HIO_SPOOL_ON_FULL_DROP_NEW;
 
 	for (int i = 0; i < FS_FULL_BIG_COUNT + 15; i++) {
@@ -1127,8 +1143,75 @@ ZTEST(hio_spool, test_fs_full_drop_new_enospc)
 	zassert_equal(peek(), first);
 }
 
+ZTEST(hio_spool, test_fs_full_drop_new_enospc)
+{
+	fs_full_drop_new_enospc(FS_FULL_SIZE);
+}
+
+ZTEST(hio_spool, test_unlimited_fs_full_drop_new_enospc)
+{
+	fs_full_drop_new_enospc(-1);
+}
+
 /* Messages of 300 bytes take a block each (above the inline limit) */
 #define BLOCK_LEN 300
+
+/* Without a count limit the spool takes messages until the file system is
+ * full, far past the default size. The estimate of the build check of the
+ * default size refuses one message more than fit, also after the file system
+ * turned over (the oldest messages dropped for the new ones). */
+ZTEST(hio_spool, test_unlimited_fills_fs)
+{
+	struct fs_statvfs st;
+	int saved;
+	int ret = 0;
+
+	zassert_ok(fs_statvfs("/lfs1", &st));
+
+	g_hio_spool_config.size = -1;
+	g_hio_spool_config.on_full = HIO_SPOOL_ON_FULL_DROP_NEW;
+
+	for (saved = 0; saved < (int)st.f_blocks; saved++) {
+		ret = save_big(BLOCK_LEN, saved, NULL);
+		if (ret) {
+			break;
+		}
+	}
+
+	zassert_equal(ret, -ENOSPC, "save %d: %d", saved, ret);
+	zassert_equal(count(), saved);
+	zassert_true(saved > CONFIG_HIO_SPOOL_DEFAULT_SIZE, "only %d saved", saved);
+
+	g_hio_spool_config.on_full = HIO_SPOOL_ON_FULL_DROP_OLDEST;
+	for (int i = 0; i < saved; i++) {
+		zassert_ok(save_big(BLOCK_LEN, saved + i, NULL), "save %d", saved + i);
+	}
+
+	int turned = count();
+	int most = MAX(saved, turned);
+
+	TC_PRINT("%lu blocks of %lu B: %d messages, %d after the turn over\n",
+		 (unsigned long)st.f_blocks, (unsigned long)st.f_frsize, saved, turned);
+
+	zassert_true(HIO_SPOOL_LITTLEFS_BLOCKS(most + 1, st.f_frsize) > st.f_blocks,
+		     "%d messages estimated to fit", most + 1);
+	/* Off by a few messages at most */
+	zassert_true(HIO_SPOOL_LITTLEFS_BLOCKS(most - most / 16, st.f_frsize) <= st.f_blocks,
+		     "%d messages estimated not to fit", most - most / 16);
+}
+
+/* The build check finds the partition and the block size of the file system
+ * from its fstab entry (block64k.overlay: the one of wimber) */
+ZTEST(hio_spool, test_build_check_geometry)
+{
+#if defined(HIO_SPOOL_LITTLEFS_FS_SIZE)
+	zassert_equal(HIO_SPOOL_LITTLEFS_FS_SIZE, DT_REG_SIZE(DT_NODELABEL(TEST_PARTITION)));
+	zassert_equal(HIO_SPOOL_LITTLEFS_FS_BLOCK_SIZE, BLOCK_SIZE);
+#else
+	zassert_false(BLOCK64K, "the fstab entry of block64k.overlay not found");
+	ztest_test_skip();
+#endif
+}
 
 ZTEST(hio_spool, test_fs_full_multi_drop)
 {

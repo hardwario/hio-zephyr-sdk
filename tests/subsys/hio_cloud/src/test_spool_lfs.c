@@ -249,6 +249,34 @@ ZTEST(hio_cloud_spool_lfs, test_wa_sent_dir_empty)
 	zassert_equal(count_files(NULL), 0);
 }
 
+ZTEST(hio_cloud_spool_lfs, test_size_unlimited_active)
+{
+	/* -1: as many messages as fit, the spool is active */
+	g_hio_spool_config.size = -1;
+
+	zassert_equal(hio_cloud_send_data(g_payload, sizeof(g_payload), K_FOREVER), -EINVAL);
+	zassert_equal(g_fake.uplink_count, 0);
+
+	store_payload();
+	assert_one_file(g_payload, sizeof(g_payload));
+}
+
+ZTEST(hio_cloud_spool_lfs, test_size_zero_inactive)
+{
+	g_hio_spool_config.size = 0;
+	g_hio_cloud_config.spool_mode = HIO_CLOUD_SPOOL_MODE_ON_FAILURE;
+	g_fake.uplink_ret = -EIO;
+
+	/* Neither sent nor stored */
+	zassert_equal(send(g_payload, sizeof(g_payload)), -EIO);
+	zassert_equal(count_files(NULL), 0);
+
+	fake_reset();
+	zassert_ok(hio_cloud_send_data(g_payload, sizeof(g_payload), K_FOREVER));
+	zassert_equal(g_fake.uplink_count, 1);
+	assert_data_msg(0, g_payload, sizeof(g_payload));
+}
+
 ZTEST(hio_cloud_spool_lfs, test_of_error_file_is_frame)
 {
 	store_payload();

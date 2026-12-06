@@ -6,8 +6,8 @@
 
 /* The spool of the cloud (CONFIG_HIO_CLOUD_SPOOL) over the RAM fake of the
  * hio_spool library: K_FOREVER with an active spool, the timeout of
- * hio_cloud_send(), the runtime switch (size 0), the preload at init and the
- * config items. Only with TEST_SPOOL. */
+ * hio_cloud_send(), the runtime switch (size 0; -1 keeps the spool active),
+ * the preload at init and the config items. Only with TEST_SPOOL. */
 
 #include "fake_backend.h"
 #include "fake_spool.h"
@@ -108,6 +108,27 @@ ZTEST(hio_cloud_spool_send, test_forever_refused_when_spool_active)
 	assert_data_msg(0, g_payload2, sizeof(g_payload2));
 }
 
+ZTEST(hio_cloud_spool_send, test_size_unlimited_active)
+{
+	int calls = 0;
+
+	/* -1: as many messages as fit, the spool is active */
+	g_fake_spool.size = -1;
+
+	zassert_equal(hio_cloud_send_data(g_payload, sizeof(g_payload), K_FOREVER), -EINVAL);
+	zassert_equal(hio_cloud_send_data_cb(cb_count, &calls, K_FOREVER), -EINVAL);
+	zassert_equal(calls, 0);
+	zassert_equal(g_fake.uplink_count, 0);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_SAVE], 0);
+
+	/* A failed send is stored */
+	g_fake.uplink_ret = -EIO;
+	zassert_equal(hio_cloud_send_data(g_payload, sizeof(g_payload), K_SECONDS(10)),
+		      HIO_CLOUD_SEND_SPOOLED);
+	zassert_equal(g_fake.uplink_count, 1);
+	zassert_equal(fake_spool_stored(), 1);
+}
+
 ZTEST(hio_cloud_spool_send, test_forever_allowed_when_size_zero)
 {
 	int calls = 0;
@@ -172,7 +193,7 @@ ZTEST(hio_cloud_spool_send, test_preload_at_init)
 {
 	/* Only with an active spool at the init; its error (injected by test_main(),
 	 * src/main.c) does not stop the init, which this suite needs to run */
-	zassert_equal(g_fake_spool_preload_at_init, TEST_SPOOL_INIT_SIZE > 0 ? 1 : 0);
+	zassert_equal(g_fake_spool_preload_at_init, TEST_SPOOL_INIT_SIZE != 0 ? 1 : 0);
 }
 
 static const struct hio_config_item *find_item(const struct hio_config *module, const char *name)

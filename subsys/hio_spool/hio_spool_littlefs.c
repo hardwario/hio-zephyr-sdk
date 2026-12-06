@@ -5,6 +5,7 @@
  */
 
 #include "hio_spool_backend.h"
+#include "hio_spool_littlefs.h"
 
 /* HIO includes */
 #include <hio/hio_buf.h>
@@ -35,6 +36,18 @@ LOG_MODULE_REGISTER(hio_spool_littlefs, CONFIG_HIO_SPOOL_LOG_LEVEL);
  */
 
 #define DIR_SPOOL CONFIG_HIO_SPOOL_LITTLEFS_DIR
+
+/* The default size must fit the file system, with messages of one block each
+ * (see hio_spool_littlefs.h, which also tells when the check is skipped) */
+#if defined(HIO_SPOOL_LITTLEFS_FS_SIZE)
+BUILD_ASSERT(CONFIG_HIO_SPOOL_DEFAULT_SIZE == 0 ||
+		     HIO_SPOOL_LITTLEFS_BLOCKS(CONFIG_HIO_SPOOL_DEFAULT_SIZE,
+					       HIO_SPOOL_LITTLEFS_FS_BLOCK_SIZE) <=
+			     HIO_SPOOL_LITTLEFS_FS_SIZE / HIO_SPOOL_LITTLEFS_FS_BLOCK_SIZE,
+	     "CONFIG_HIO_SPOOL_DEFAULT_SIZE messages do not fit the LittleFS partition: lower "
+	     "CONFIG_HIO_SPOOL_DEFAULT_SIZE, enlarge the partition, or use smaller blocks "
+	     "(CONFIG_SPI_NOR_FLASH_LAYOUT_PAGE_SIZE)");
+#endif
 
 /* Chunk of hio_spool_backend_load_cb() on the stack */
 #define LOAD_CB_CHUNK_SIZE 128

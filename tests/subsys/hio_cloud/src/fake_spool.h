@@ -52,7 +52,7 @@ enum fake_spool_fn {
 
 struct fake_spool {
 	/* Set by the tests (cleared by fake_spool_reset()) */
-	int size;        /* hio_spool_get_size(); 0 disables the spool */
+	int size;        /* hio_spool_get_size(); 0 disables the spool, -1 no count limit */
 	bool drop_new;   /* `on-full` drop-new instead of drop-oldest */
 	bool rtc_unset;  /* Every save fails with -EAGAIN, as before 2020-01-01 */
 	int64_t save_ts; /* stored_at of the next saves [s] */

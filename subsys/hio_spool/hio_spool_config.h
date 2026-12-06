@@ -17,7 +17,8 @@ enum hio_spool_on_full {
 };
 
 struct hio_spool_config {
-	/* Maximum number of stored messages, 0 = disabled */
+	/* Maximum number of stored messages, 0 = disabled, -1 = as many as the
+	 * storage holds */
 	int size;
 	enum hio_spool_on_full on_full;
 };

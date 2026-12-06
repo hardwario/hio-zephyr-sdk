@@ -82,6 +82,15 @@ ZTEST(hio_cloud_shell_spool, test_shell_count)
 	zassert_not_null(strstr(m_output, "size: 10"), "output: %s", m_output);
 }
 
+ZTEST(hio_cloud_shell_spool, test_shell_count_size_unlimited)
+{
+	g_stub.count = 3;
+	g_stub.size = -1;
+
+	zassert_ok(run(&m_test_shell, "cloud spool count"));
+	zassert_not_null(strstr(m_output, "size: -1"), "output: %s", m_output);
+}
+
 ZTEST(hio_cloud_shell_spool, test_shell_read)
 {
 	g_stub.set_id = true;

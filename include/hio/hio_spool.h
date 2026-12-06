@@ -26,7 +26,17 @@ extern "C" {
 /*
  * Persistent queue of outgoing messages. One global instance; every function
  * except hio_spool_get_size() is serialized by the library mutex. The maximum
- * number of stored messages is the `size` item of the `spool` config module.
+ * number of stored messages is the `size` item of the `spool` config module:
+ * 0 disables the spool, -1 stores as many messages as the storage holds.
+ *
+ * With -1, or a `size` above what the storage holds, the spool can fill the
+ * whole file system: other files on it then get -ENOSPC. The cost of some
+ * calls grows with the number of stored messages, as they read the spool
+ * directory: hio_spool_read_after() (so the export of all messages grows with
+ * their square) and the first call that needs the state of the storage (see
+ * hio_spool_preload()). With the LittleFS backend, the build fails when
+ * CONFIG_HIO_SPOOL_DEFAULT_SIZE messages of one block each do not fit the
+ * partition (see the Kconfig help).
  *
  * With CONFIG_HIO_CLOUD_SPOOL, modify the spool only through hio_cloud_spool_*
  * (see hio_cloud.h): the cloud keeps the state of the messages it sends.
@@ -76,12 +86,13 @@ typedef int (*hio_spool_chunk_cb)(const void *data, size_t len, void *user_data)
  *
  * When the spool holds `size` messages, the `on-full` config item decides:
  * `drop-oldest` drops the oldest message(s) to make room, `drop-new` refuses
- * the new one. When the storage itself is full, `drop-oldest` drops the
- * oldest message and retries, up to 8 times; it stops early when the spool is
- * empty or when the save fails again after a drop that freed no storage (e.g.
- * small messages LittleFS keeps in the directory metadata, or the storage
- * filled by other files). A failed save leaves nothing behind, unless the
- * removal of the partial message fails too (-EIO).
+ * the new one; with `size` -1 only the storage limits the spool. When the
+ * storage itself is full, `drop-oldest` drops the oldest message and retries,
+ * up to 8 times; it stops early when the spool is empty or when the save fails
+ * again after a drop that freed no storage (e.g. small messages LittleFS keeps
+ * in the directory metadata, or the storage filled by other files), and
+ * `drop-new` refuses the new message. A failed save leaves nothing behind,
+ * unless the removal of the partial message fails too (-EIO).
  *
  * @param buf Message data.
  * @param len Message length (> 0).
@@ -240,7 +251,8 @@ int hio_spool_preload(void);
  *
  * Does not take the library mutex.
  *
- * @return The `size` config item; 0 means the spool is disabled.
+ * @return The `size` config item: 0 means the spool is disabled, -1 as many
+ *         messages as the storage holds.
  */
 int hio_spool_get_size(void);
 

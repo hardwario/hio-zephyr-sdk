@@ -36,8 +36,8 @@ static const char *m_enum_on_full_items[] = {
 /* clang-format on */
 
 static struct hio_config_item m_config_items[] = {
-	HIO_CONFIG_ITEM_INT("size", m_config_interim.size, 0, 100,
-			    "maximum number of stored messages (0 = disabled)",
+	HIO_CONFIG_ITEM_INT("size", m_config_interim.size, -1, 10000,
+			    "maximum number of stored messages (0 = disabled, -1 = as many as fit)",
 			    CONFIG_HIO_SPOOL_DEFAULT_SIZE),
 	HIO_CONFIG_ITEM_ENUM("on-full", m_config_interim.on_full, m_enum_on_full_items,
 			     "what to drop when the spool is full", DEFAULT_ON_FULL),

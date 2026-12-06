@@ -47,7 +47,7 @@ blocks of [`hio_cloud.h`](include/hio/hio_cloud.h).
 |---|---|---|
 | `CONFIG_HIO_CLOUD_SPOOL` | `n` | Enables the spool (selects `HIO_SPOOL`; needs `HIO_CONFIG`, `HIO_RTC` and `FILE_SYSTEM_LITTLEFS`, the application mounts the file system). |
 | `CONFIG_HIO_SPOOL_LITTLEFS_DIR` | `"/lfs1/spool"` | Spool directory. |
-| `CONFIG_HIO_SPOOL_DEFAULT_SIZE` | `10` | Default of `spool size`. |
+| `CONFIG_HIO_SPOOL_DEFAULT_SIZE` | `10` | Default of `spool size`, 0 to 10000. The build fails when this many messages of one LittleFS block each (with the metadata of LittleFS) do not fit the partition of the `zephyr,fstab,littlefs` node: lower it, enlarge the partition or use smaller blocks (`CONFIG_SPI_NOR_FLASH_LAYOUT_PAGE_SIZE`). |
 | `CONFIG_HIO_SPOOL_DEFAULT_ON_FULL_DROP_OLDEST` / `_DROP_NEW` | drop-oldest | Default of `spool on-full`. |
 | `CONFIG_HIO_CLOUD_SPOOL_DEFAULT_MODE_WRITE_AHEAD` / `_ON_FAILURE` | write-ahead | Default of `cloud spool-mode`. |
 | `CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT` | `300` | Default of `cloud spool-send-timeout` [s]. |
@@ -55,8 +55,8 @@ blocks of [`hio_cloud.h`](include/hio/hio_cloud.h).
 
 | Config item | Values | |
 |---|---|---|
-| `spool size` | 0 to 100 | Maximum number of stored messages; 0 disables the spool. |
-| `spool on-full` | `drop-oldest`, `drop-new` | What a save does with the spool full. |
+| `spool size` | -1 to 10000 | Maximum number of stored messages; 0 disables the spool, -1 stores as many as the storage holds. |
+| `spool on-full` | `drop-oldest`, `drop-new` | What a save does with the spool or the storage full. |
 | `cloud spool-mode` | `write-ahead`, `on-failure` | Store every message before its send and delete it once sent, or store it only after its send failed. Write-ahead costs a write and a delete per send, and with the spool full and `drop-oldest` it drops the oldest message also when the send succeeds. |
 | `cloud spool-send-timeout` | 10 to 86400 | Timeout of `hio_cloud_send()` [s] while the spool is active. |
 
@@ -69,6 +69,16 @@ instead. After a send whose message went out, the stored messages go out
 too, oldest first, within the rest of its timeout and at most
 `CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX`. The spool stores nothing while the RTC is
 not set (before 2020-01-01).
+
+Storage: every message is a LittleFS file, which takes at least one block
+(100 messages of 300 B take about 110 blocks of 4 KiB); only a message no
+longer than the LittleFS cache stays in the directory metadata. With `spool
+size` -1, or one above what the file system holds, the spool can fill the
+whole file system, so other files on it get `-ENOSPC`. Some costs grow with the number of stored
+messages, as they read the spool directory: the first call that needs the
+state of the spool (`hio_spool_preload()` in the init work of `hio_cloud`,
+about 20 ms per message with 4 KiB blocks on SPI NOR flash) and the export,
+which reads the directory up to each message it reads.
 
 Stack: the spool calls run in the calling thread. `hio_spool_save()` needs
 about 3.6 KiB and `hio_spool_load()` about 3.1 KiB (see

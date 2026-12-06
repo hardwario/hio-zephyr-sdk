@@ -14,7 +14,8 @@ tests:
     integration_platforms:
       - native_sim
   # The same tests on the LittleFS geometry of wimber: 64 KiB erase blocks, a
-  # 0x720000 partition and its fstab sizes (block64k.overlay)
+  # 0x720000 partition and its fstab sizes (block64k.overlay, whose fstab entry
+  # also feeds the build check of the default size)
   hio_spool.block64k:
     tags: hio hio_spool
     extra_dtc_overlay_files:
