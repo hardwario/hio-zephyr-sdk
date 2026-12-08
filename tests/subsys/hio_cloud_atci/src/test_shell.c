@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 /*
@@ -155,6 +156,37 @@ ZTEST(hio_cloud_shell_spool, test_shell_pop_error_reports_id)
 	zassert_equal(run(&m_test_shell, "cloud spool pop"), -EBUSY);
 	zassert_not_null(strstr(m_output, "9"), "output: %s", m_output);
 	zassert_not_null(strstr(m_output, "-16"), "output: %s", m_output);
+}
+
+/* An error of the content: reported with the identifier of the message */
+ZTEST(hio_cloud_shell_spool, test_shell_read_content_error_reports_id)
+{
+	char expected[64];
+
+	g_stub.set_id = true;
+	g_stub.id = STUB_ID_VECTOR;
+	g_stub.ret = -EBADMSG;
+
+	snprintf(expected, sizeof(expected), "read of message 1763461760000 failed: %d",
+		 -EBADMSG);
+	zassert_equal(run(&m_test_shell, "cloud spool read"), -EBADMSG);
+	zassert_not_null(strstr(m_output, expected), "output: %s", m_output);
+	zassert_equal(g_stub.read_calls, 1);
+}
+
+/* An error of the device: reported without the identifier of the message */
+ZTEST(hio_cloud_shell_spool, test_shell_read_system_error_no_id)
+{
+	g_stub.set_id = true;
+	g_stub.id = 4242;
+	g_stub.ret = -ENODEV;
+
+	zassert_equal(run(&m_test_shell, "cloud spool read"), -ENODEV);
+	zassert_is_null(strstr(m_output, "4242"), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "-19"), "output: %s", m_output);
+
+	zassert_equal(run(&m_test_shell, "cloud spool pop"), -ENODEV);
+	zassert_is_null(strstr(m_output, "4242"), "output: %s", m_output);
 }
 
 ZTEST(hio_cloud_shell_spool, test_shell_delete_busy)

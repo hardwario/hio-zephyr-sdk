@@ -252,14 +252,75 @@ ZTEST(hio_cloud_atci, test_pop_error_mid_line_closed)
 		  "$SPOOL: 3,\"" STUB_LINE_VECTOR "\"\r\nERROR: \"-5\"\r\n\r\n");
 }
 
-/* BL12: the number, not the text of the ATCI core ("Permission denied") */
-ZTEST(hio_cloud_atci, test_read_token_unset_numeric)
+/* Errors that would come for every message: no $SPOOL line, so that the
+ * message is not taken for one that cannot be exported. BL12: the number,
+ * not the text of the ATCI core (e.g. "Permission denied" for -EACCES). */
+ZTEST(hio_cloud_atci, test_read_system_errors_no_marker)
 {
+	static const int errs[] = {-ENODEV, -EACCES, -EINVAL, -ENOMEM, -EAGAIN};
+
+	g_stub.set_id = true;
+	g_stub.id = 4;
+
+	for (size_t i = 0; i < ARRAY_SIZE(errs); i++) {
+		g_stub.ret = errs[i];
+
+		at_expect("AT$SPOOL=\"read\"", error_text(errs[i]));
+		at_expect("AT$SPOOL=\"pop\"", error_text(errs[i]));
+
+		/* From the export, not from the parser (-EINVAL) */
+		zassert_equal(g_stub.read_calls, (int)i + 1, "err %d", errs[i]);
+		zassert_equal(g_stub.pop_calls, (int)i + 1, "err %d", errs[i]);
+	}
+}
+
+/* Errors of the content and of the storage concern the message */
+ZTEST(hio_cloud_atci, test_read_message_errors_marker)
+{
+	static const int errs[] = {-EBADMSG, -EFBIG, -ERANGE, -EFAULT, -EIO, -ENOENT};
+	char expected[64];
+
 	g_stub.set_id = true;
 	g_stub.id = STUB_ID_VECTOR;
-	g_stub.ret = -EACCES;
 
-	at_expect("AT$SPOOL=\"read\"", "$SPOOL: 1763461760000,\"\"\r\nERROR: \"-13\"\r\n\r\n");
+	for (size_t i = 0; i < ARRAY_SIZE(errs); i++) {
+		g_stub.ret = errs[i];
+
+		snprintf(expected, sizeof(expected), "$SPOOL: 1763461760000,\"\"\r\n%s",
+			 error_text(errs[i]));
+		at_expect("AT$SPOOL=\"read\"", expected);
+	}
+}
+
+/* A storage error of pop concerns the message too (it stays stored) */
+ZTEST(hio_cloud_atci, test_pop_storage_error_marker)
+{
+	char expected[64];
+
+	g_stub.set_id = true;
+	g_stub.id = STUB_ID_VECTOR;
+	g_stub.ret = -EIO;
+
+	snprintf(expected, sizeof(expected), "$SPOOL: 1763461760000,\"\"\r\n%s",
+		 error_text(-EIO));
+	at_expect("AT$SPOOL=\"pop\"", expected);
+	zassert_equal(g_stub.pop_calls, 1);
+}
+
+/* A line cut short by an error of the device: closed, and no marker */
+ZTEST(hio_cloud_atci, test_read_system_error_mid_line_closed)
+{
+	char expected[128];
+
+	g_stub.set_id = true;
+	g_stub.id = 3;
+	g_stub.line = STUB_LINE_VECTOR STUB_LINE_VECTOR;
+	g_stub.pieces = 1;
+	g_stub.ret = -ENODEV;
+
+	snprintf(expected, sizeof(expected), "$SPOOL: 3,\"" STUB_LINE_VECTOR "\"\r\n%s",
+		 error_text(-ENODEV));
+	at_expect("AT$SPOOL=\"read\"", expected);
 }
 
 /* A storage error before a message was picked: no identifier */

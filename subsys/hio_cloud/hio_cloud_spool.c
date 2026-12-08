@@ -436,7 +436,8 @@ static int export_line(struct export_ctx *x)
 /* Writes out the line of the oldest message newer than @p after (NULL: the
  * oldest one) and, with @p pop, deletes it; the spool lock must be held. The
  * walk goes on only to newer messages, so each one is visited at most once.
- * @p id is set only when a message is the result or the cause of an error. */
+ * @p id is set only when a message is the result or the cause of an error
+ * (an error of the device too, see hio_cloud_spool_msg_err()). */
 static int export_locked(const hio_spool_id *after, bool pop, hio_spool_id *id,
 			 hio_cloud_spool_line_cb cb, void *user_data)
 {
@@ -496,7 +497,9 @@ static int export_locked(const hio_spool_id *after, bool pop, hio_spool_id *id,
 			continue;
 		}
 
-		/* Also for every error: the caller can skip or delete it */
+		/* Also for every error: the caller can skip the message, or
+		 * delete it after an error of its content; an error of the
+		 * device does not concern it, see hio_cloud_spool_msg_err() */
 		*id = x.id;
 
 		if (ret || !pop) {

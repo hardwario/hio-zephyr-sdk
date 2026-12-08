@@ -105,11 +105,20 @@ build fails unless `CONFIG_HIO_ATCI_STACK_SIZE` (with `HIO_CLOUD_ATCI`) and
 `<id>` is decimal. With the spool empty, or nothing newer than `<id>`, the
 response is only `OK`. Only a line followed by `OK` is whole. An error is
 `ERROR: "<errno>"` with the negative errno in decimal (e.g. `ERROR: "-16"`
-for `-EBUSY`). When the error concerns a message (it cannot be exported,
-e.g. `-EBADMSG`, `-EFBIG` or `-ERANGE` for one stored before 2000-01-01, or
-`-EBUSY` for `pop` of the message being sent), `$SPOOL: <id>,""` comes
-before it, so that the message can be skipped (`"read",<id>`) or deleted; a
-line cut short by an error is closed with `"` before the `ERROR`. The
+for `-EBUSY`); the numbers here are those of the device (picolibc), a host
+libc may differ (e.g. `EBADMSG`). An error that concerns a message, which
+cannot be exported now, comes after `$SPOOL: <id>,""`, so that the message
+can be skipped (`"read",<id>`); an error of the device does not:
+
+- an error of its content (`-77` `-EBADMSG`, `-27` `-EFBIG`, `-34` `-ERANGE`
+  for one stored before 2000-01-01): skip the message or delete it;
+- a storage error (e.g. `-5` `-EIO`, `-14` `-EFAULT`), or `-16` `-EBUSY` for
+  `pop` of the message being sent: skip it and try it again later;
+- an error of the device, which every message would get, comes without the
+  `$SPOOL:` line: the serial number (`-19`) or the claim token (`-13`) not
+  available, the hash (`-22`), memory (`-12`).
+
+A line cut short by an error is closed with `"` before the `ERROR`. The
 commands wait at most 30 s for the spool lock (`ERROR: "-11"` after it).
 
 | Shell command | Output | |

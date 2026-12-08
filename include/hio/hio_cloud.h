@@ -697,10 +697,13 @@ typedef int (*hio_cloud_spool_line_cb)(const char *hex, void *user_data);
  * @param after     Bound (it need not name a stored message), NULL for the
  *                  oldest message.
  * @param id        Identifier of the message: set before the first call of
- *                  @p cb and on every error after the message was picked
- *                  (-EBADMSG, -EFBIG, -ERANGE, but also a storage error or
- *                  -ENODEV), so that a message that cannot be exported can be
- *                  skipped (as @p after) or deleted by it; untouched when no
+ *                  @p cb and on every error after the message was picked, so
+ *                  that a message that cannot be exported can be skipped (as
+ *                  @p after): after an error of its content (-EBADMSG,
+ *                  -EFBIG, -ERANGE) it may be deleted, after a storage error
+ *                  it is tried again later. Errors of the device (-ENODEV,
+ *                  -EACCES, -EINVAL of the hash, -ENOMEM) do not concern the
+ *                  message: every message would get them. Untouched when no
  *                  message was picked (-ENOENT, -EAGAIN of the lock, an error
  *                  of the walk of the spool, a NULL argument).
  * @param cb        Callback receiving the line.
@@ -708,7 +711,8 @@ typedef int (*hio_cloud_spool_line_cb)(const char *hex, void *user_data);
  * @param timeout   Longest wait for the spool lock.
  *
  * @retval 0        The whole line went to @p cb.
- * @retval -EINVAL  @p id or @p cb is NULL.
+ * @retval -EINVAL  @p id or @p cb is NULL, or the hash failed (nothing went
+ *                  to @p cb).
  * @retval -EAGAIN  The spool lock was not acquired within @p timeout.
  * @retval -ENOENT  No message newer than @p after (but the skipped ones).
  * @retval -ENODEV  The serial number is not available (0, or the PIB not

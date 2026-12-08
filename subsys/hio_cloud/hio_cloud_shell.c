@@ -282,7 +282,7 @@ static int spool_export(const struct shell *shell, const hio_spool_id *after, bo
 
 	if (ret == -ENOENT && id == HIO_CLOUD_SPOOL_ID_NONE) {
 		shell_print(shell, "no message");
-	} else if (ret && id != HIO_CLOUD_SPOOL_ID_NONE) {
+	} else if (ret && id != HIO_CLOUD_SPOOL_ID_NONE && hio_cloud_spool_msg_err(ret)) {
 		/* Also a line cut short by an error */
 		shell_error(shell, "%s of message %llu failed: %d", pop ? "pop" : "read",
 			    (unsigned long long)id, ret);

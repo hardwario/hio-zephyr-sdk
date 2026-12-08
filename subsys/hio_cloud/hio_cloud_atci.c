@@ -124,8 +124,9 @@ static int spool_export(const struct hio_atci *atci, const hio_spool_id *after, 
 		/* Also a line cut short by an error: only a line followed by OK
 		 * is whole */
 		hio_atci_println(atci, "\"");
-	} else if (ret && id != HIO_CLOUD_SPOOL_ID_NONE) {
-		/* The message that failed, to skip (read after it) or delete */
+	} else if (ret && id != HIO_CLOUD_SPOOL_ID_NONE && hio_cloud_spool_msg_err(ret)) {
+		/* The message that cannot be exported now, to skip (read after
+		 * it) */
 		hio_atci_printfln(atci, "$SPOOL: %llu,\"\"", (unsigned long long)id);
 	}
 

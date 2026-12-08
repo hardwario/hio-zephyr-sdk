@@ -18,6 +18,7 @@
 #include <zephyr/kernel.h>
 
 /* Standard includes */
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -74,6 +75,24 @@ static inline bool hio_cloud_spool_parse_id(const char *s, hio_spool_id *id)
 	*id = num;
 
 	return true;
+}
+
+/* Whether @p err (negative) of an export concerns its message, which cannot
+ * be exported now (e.g. -EBADMSG, a storage error, -EBUSY of pop), rather
+ * than the device, where every message would get it. AT$SPOOL and
+ * `cloud spool` name the message only for the former. */
+static inline bool hio_cloud_spool_msg_err(int err)
+{
+	switch (err) {
+	case -ENODEV: /* No serial number */
+	case -EACCES: /* No claim token */
+	case -EINVAL: /* The hash failed */
+	case -ENOMEM:
+	case -EAGAIN: /* The spool lock */
+		return false;
+	default:
+		return true;
+	}
 }
 
 /* Takes the spool lock, which serializes the spool operations of the cloud

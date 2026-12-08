@@ -422,6 +422,7 @@ ZTEST(hio_cloud_spool_export, test_pop_bad_item_kept_id_reported)
 	zassert_ok(fake_spool_add(frame, sizeof(frame), VEC_STORED_AT, &bad));
 
 	zassert_equal(pop_line(&id), -EBADMSG);
+	zassert_true(hio_cloud_spool_msg_err(-EBADMSG));
 	zassert_equal(id, bad);
 	id = 0;
 	zassert_equal(read_line(NULL, &id), -EBADMSG);
@@ -433,6 +434,7 @@ ZTEST(hio_cloud_spool_export, test_pop_bad_item_kept_id_reported)
 
 	id = 0;
 	zassert_equal(read_line(&bad, &id), -ERANGE);
+	zassert_true(hio_cloud_spool_msg_err(-ERANGE));
 	zassert_equal(id, old);
 	zassert_true(fake_spool_has(old));
 
@@ -451,6 +453,8 @@ ZTEST(hio_cloud_spool_export, test_read_sn_zero_enodev)
 
 	zassert_equal(read_line(NULL, &id), -ENODEV);
 	zassert_equal(id, id1);
+	/* Set, but no marker: every message would get it */
+	zassert_false(hio_cloud_spool_msg_err(-ENODEV));
 	zassert_equal(pop_line(&id), -ENODEV);
 	zassert_equal(m_out.calls, 0);
 	zassert_true(fake_spool_has(id1));
@@ -484,6 +488,7 @@ ZTEST(hio_cloud_spool_export, test_read_token_error_eacces)
 	g_stub_claim_token_ret = -EIO;
 
 	zassert_equal(read_line(NULL, &id), -EACCES);
+	zassert_false(hio_cloud_spool_msg_err(-EACCES));
 	zassert_equal(pop_line(&id), -EACCES);
 	zassert_equal(m_out.calls, 0);
 	zassert_true(fake_spool_has(id1));
@@ -556,7 +561,7 @@ ZTEST(hio_cloud_spool_export, test_id_untouched_when_nothing_left)
 }
 
 /* L1: an unreadable head is reported with its identifier, so that it can be
- * skipped or deleted */
+ * skipped and tried again later */
 ZTEST(hio_cloud_spool_export, test_pop_unreadable_head_id_set)
 {
 	hio_spool_id id1 = add_vec();
@@ -564,6 +569,7 @@ ZTEST(hio_cloud_spool_export, test_pop_unreadable_head_id_set)
 
 	fake_spool_fail_next(FAKE_SPOOL_LOAD_CB, -EIO);
 	zassert_equal(pop_line(&id), -EIO);
+	zassert_true(hio_cloud_spool_msg_err(-EIO));
 	zassert_equal(id, id1);
 
 	id = 0;
@@ -693,6 +699,7 @@ ZTEST(hio_cloud_spool_export, test_pop_inflight_oldest_busy)
 	start_drain_blocked(id1);
 
 	zassert_equal(pop_line(&id), -EBUSY);
+	zassert_true(hio_cloud_spool_msg_err(-EBUSY));
 	zassert_equal(id, id1);
 	zassert_equal(m_out.calls, 0);
 	zassert_true(fake_spool_has(id1));
