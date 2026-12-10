@@ -86,6 +86,10 @@ int test_fs_unlink(const char *path)
 /* The next directory scan of the front-end fails with it when set */
 static int m_scan_ret;
 
+/* When set, the directory read of the backend that many reads from now fails
+ * with -EIO (test_fs_readdir()) */
+static int m_readdir_fail_in;
+
 FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(m_lfs_data);
 
 static struct fs_mount_t m_mnt = {
@@ -137,20 +141,23 @@ static void remove_spool_dir(void)
 /* hio_spool.c, CONFIG_ZTEST only: drop the state in RAM as a reboot does */
 void hio_spool_test_reboot(void);
 
-/* The spool keeps its state in RAM - make it read the storage again (-ENOENT
- * of an identifier that is not older than the oldest message does) */
+/* The spool keeps its state in RAM - make it read the storage again (a storage
+ * error does, also on an empty spool; the bound of the newest identifier and
+ * the deletes it remembers stay) */
 static void forget_cache(void)
 {
-	zassert_equal(hio_spool_delete(ID_MISSING), -ENOENT);
+	m_unlink_ret = -EIO;
+	zassert_equal(hio_spool_delete(ID_MISSING), -EIO);
 }
 
 static void before(void *fixture)
 {
 	ARG_UNUSED(fixture);
 
-	/* Left armed by a failed test - forget_cache() deletes too */
+	/* Left armed by a failed test */
 	m_unlink_ret = 0;
 	m_scan_ret = 0;
+	m_readdir_fail_in = 0;
 
 	remove_spool_dir();
 
@@ -267,6 +274,16 @@ int test_backend_scan(struct hio_spool_backend_scan *scan)
 	return hio_spool_backend_scan(scan);
 }
 
+/* Scans of the next count(), which must give `expected` */
+static int count_scans(int expected)
+{
+	int scans = m_scans;
+
+	zassert_equal(count(), expected);
+
+	return m_scans - scans;
+}
+
 /* Directory entries read by the backend (CMakeLists.txt routes its calls of
  * fs_readdir() here); the end of the directory counts as one */
 static int m_readdirs;
@@ -274,6 +291,10 @@ static int m_readdirs;
 int test_fs_readdir(struct fs_dir_t *dir, struct fs_dirent *entry)
 {
 	m_readdirs++;
+
+	if (m_readdir_fail_in && !--m_readdir_fail_in) {
+		return -EIO;
+	}
 
 	return fs_readdir(dir, entry);
 }
@@ -701,6 +722,20 @@ static void save_abc(hio_spool_id ids[3])
 	}
 }
 
+/* Save `n` messages one second apart, with room for all of them */
+static void save_n(hio_spool_id *ids, int n)
+{
+	char msg[16];
+
+	g_hio_spool_config.size = n;
+
+	for (int i = 0; i < n; i++) {
+		g_stub_rtc_ts = TS_BASE_S + i;
+		snprintf(msg, sizeof(msg), "message %d", i);
+		save(msg, &ids[i]);
+	}
+}
+
 static hio_spool_id read_after(hio_spool_id after)
 {
 	hio_spool_id id;
@@ -712,9 +747,17 @@ ZTEST(hio_spool, test_new_api_args_einval)
 {
 	hio_spool_id id;
 	int64_t stored_at;
+	size_t n;
 	HIO_BUF_DEFINE(buf, 8);
 
 	zassert_equal(hio_spool_read_after(0, NULL), -EINVAL);
+	n = 99;
+	zassert_equal(hio_spool_list_after(NULL, NULL, 1, &n), -EINVAL);
+	zassert_equal(n, 0);
+	zassert_equal(hio_spool_list_after(NULL, &id, 1, NULL), -EINVAL);
+	n = 99;
+	zassert_equal(hio_spool_list_after(NULL, &id, 0, &n), -EINVAL);
+	zassert_equal(n, 0);
 	zassert_equal(hio_spool_pop(NULL, &id), -EINVAL);
 	zassert_equal(hio_spool_pop(&buf, NULL), -EINVAL);
 	zassert_equal(hio_spool_load_cb(ID_BASE, NULL, NULL), -EINVAL);
@@ -760,16 +803,9 @@ ZTEST(hio_spool, test_read_after_newest_no_walk)
 {
 	static hio_spool_id ids[100];
 	hio_spool_id id;
-	char msg[32];
 	int readdirs;
 
-	g_hio_spool_config.size = ARRAY_SIZE(ids);
-
-	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
-		g_stub_rtc_ts = TS_BASE_S + i;
-		snprintf(msg, sizeof(msg), "message %d", i);
-		save(msg, &ids[i]);
-	}
+	save_n(ids, ARRAY_SIZE(ids));
 
 	/* Valid cache (the saves keep it) */
 	zassert_equal(count(), ARRAY_SIZE(ids));
@@ -809,6 +845,174 @@ ZTEST(hio_spool, test_read_after_invalid_cache_walks)
 
 	hio_spool_test_reboot();
 	zassert_equal(read_after(ids[1]), ids[2]);
+}
+
+/* list_after ------------------------------------------------------------------*/
+
+#define LIST_MAX 8
+
+static hio_spool_id m_listed[LIST_MAX];
+
+/* List up to `max` messages after `after`: `want` (`len` of them) */
+static void assert_listed(const hio_spool_id *after, size_t max, const hio_spool_id *want,
+			  size_t len)
+{
+	size_t n = 0;
+
+	zassert_ok(hio_spool_list_after(after, m_listed, max, &n));
+	zassert_equal(n, len);
+	zassert_mem_equal(m_listed, want, len * sizeof(want[0]));
+}
+
+/* Nothing to list after `after` */
+static void assert_list_enoent(const hio_spool_id *after)
+{
+	size_t n = 99;
+
+	zassert_equal(hio_spool_list_after(after, m_listed, LIST_MAX, &n), -ENOENT);
+	zassert_equal(n, 0);
+}
+
+ZTEST(hio_spool, test_list_after_in_order)
+{
+	hio_spool_id ids[3];
+
+	save_abc(ids);
+
+	assert_listed(NULL, LIST_MAX, ids, 3);
+	assert_listed(&ids[0], LIST_MAX, &ids[1], 2);
+	assert_list_enoent(&ids[2]);
+}
+
+/* The walk stops at the last identifier listed */
+ZTEST(hio_spool, test_list_after_early_stop)
+{
+	hio_spool_id ids[20];
+	int readdirs;
+
+	save_n(ids, ARRAY_SIZE(ids));
+
+	readdirs = m_readdirs;
+	assert_listed(&ids[2], LIST_MAX, &ids[3], LIST_MAX);
+	zassert_equal(m_readdirs - readdirs, 3 + LIST_MAX, "%d entries read",
+		      m_readdirs - readdirs);
+}
+
+/* A bound need not name a message; fewer than `max` at the end */
+ZTEST(hio_spool, test_list_after_bound_between)
+{
+	hio_spool_id ids[20];
+	hio_spool_id after;
+
+	save_n(ids, ARRAY_SIZE(ids));
+
+	after = ids[15] + 1;
+	assert_listed(&after, LIST_MAX, &ids[16], 4);
+
+	after = 0;
+	assert_listed(&after, LIST_MAX, ids, LIST_MAX);
+}
+
+/* With the cached state valid, nothing newer than the newest message (or an
+ * empty spool) answers from RAM */
+ZTEST(hio_spool, test_list_after_newest_no_walk)
+{
+	hio_spool_id ids[3];
+	hio_spool_id after;
+	int readdirs;
+
+	/* An empty spool whose walk would read an entry */
+	create_raw_file("readme.txt", "text", 4);
+	zassert_equal(count(), 0);
+
+	readdirs = m_readdirs;
+	assert_list_enoent(NULL);
+	zassert_equal(m_readdirs - readdirs, 0, "list_after on an empty spool walks");
+
+	/* The saves keep the cache valid */
+	save_abc(ids);
+
+	readdirs = m_readdirs;
+	assert_list_enoent(&ids[2]);
+	after = UINT64_MAX;
+	assert_list_enoent(&after);
+	zassert_equal(m_readdirs - readdirs, 0, "list_after(newest) walks the directory");
+
+	assert_listed(&ids[1], LIST_MAX, &ids[2], 1);
+}
+
+ZTEST(hio_spool, test_list_after_invalid_cache_walks)
+{
+	hio_spool_id ids[3];
+
+	save_abc(ids);
+
+	/* Cache invalid, newest unknown (0) - must not be taken as a bound */
+	hio_spool_test_reboot();
+	assert_listed(&ids[0], LIST_MAX, &ids[1], 2);
+
+	hio_spool_test_reboot();
+	assert_list_enoent(&ids[2]);
+}
+
+ZTEST(hio_spool, test_list_after_skips_deleted_and_foreign)
+{
+	hio_spool_id ids[3];
+
+	/* Foreign names before, between and after the messages */
+	create_raw_file("1969-12-31T23-59-59-999Z", "past", 4);
+	save_abc(ids);
+	create_raw_file("2026-01-01T00-00-00-000Z.bak", "backup", 6);
+	create_raw_file("readme.txt", "text", 4);
+	zassert_ok(hio_spool_delete(ids[1]));
+
+	const hio_spool_id want[] = {ids[0], ids[2]};
+
+	assert_listed(NULL, 2, want, 2);
+}
+
+/* The paging idiom: the bound is the last identifier the previous call
+ * listed, in the array the call fills */
+ZTEST(hio_spool, test_list_after_aliased_bound)
+{
+	hio_spool_id ids[5];
+	int readdirs;
+
+	save_n(ids, ARRAY_SIZE(ids));
+
+	/* Pages of 2 into m_listed; the bound is the last identifier of the page
+	 * before (m_listed[n - 1]) */
+	assert_listed(NULL, 2, &ids[0], 2);
+	assert_listed(&m_listed[1], 2, &ids[2], 2);
+	assert_listed(&m_listed[1], 2, &ids[4], 1);
+	assert_list_enoent(&m_listed[0]);
+
+	/* The deleted oldest message as the bound the walk overwrites: the walk
+	 * starts below every stored message, the next peek reads nothing */
+	zassert_ok(hio_spool_delete(ids[0]));
+	m_listed[0] = ids[0];
+	assert_listed(&m_listed[0], 2, &ids[1], 2);
+
+	readdirs = m_readdirs;
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(m_readdirs - readdirs, 0, "peek walks the directory");
+}
+
+/* An error of the walk: nothing listed, and the state is read again */
+ZTEST(hio_spool, test_list_after_walk_error_invalidates)
+{
+	hio_spool_id ids[3];
+	size_t n = 99;
+
+	save_abc(ids);
+	zassert_equal(count(), 3);
+
+	/* The second entry, after one was listed */
+	m_readdir_fail_in = 2;
+	zassert_equal(hio_spool_list_after(NULL, m_listed, LIST_MAX, &n), -EIO);
+	zassert_equal(n, 0);
+
+	zassert_equal(count_scans(3), 1);
 }
 
 ZTEST(hio_spool, test_pop_returns_oldest_and_deletes)
@@ -1378,15 +1582,8 @@ ZTEST(hio_spool, test_hundred_items)
 {
 	static hio_spool_id ids[100];
 	hio_spool_id id;
-	char msg[32];
 
-	g_hio_spool_config.size = ARRAY_SIZE(ids);
-
-	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
-		g_stub_rtc_ts = TS_BASE_S + i;
-		snprintf(msg, sizeof(msg), "message %d", i);
-		save(msg, &ids[i]);
-	}
+	save_n(ids, ARRAY_SIZE(ids));
 
 	zassert_equal(count(), ARRAY_SIZE(ids));
 	zassert_equal(peek(), ids[0]);
@@ -1605,6 +1802,300 @@ ZTEST(hio_spool, test_missing_old_id_keeps_cache)
 	zassert_equal(m_scans - scans, 1);
 }
 
+/* A message deleted through the spool (e.g. one listed, then deleted before
+ * its load): its -ENOENT is what the cache says - no scan */
+ZTEST(hio_spool, test_load_deleted_no_rescan)
+{
+	hio_spool_id ids[10];
+	int64_t stored_at;
+	int calls = 0;
+	int scans;
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_n(ids, ARRAY_SIZE(ids));
+	zassert_equal(count(), 10);
+
+	scans = m_scans;
+	zassert_ok(hio_spool_delete(ids[5]));
+	zassert_equal(hio_spool_load(ids[5], &buf), -ENOENT);
+	zassert_equal(hio_spool_load_cb(ids[5], count_chunk, &calls), -ENOENT);
+	zassert_equal(hio_spool_get_stored_at(ids[5], &stored_at), -ENOENT);
+	zassert_equal(hio_spool_delete(ids[5]), -ENOENT, "second delete");
+	zassert_equal(count(), 9);
+	zassert_equal(m_scans - scans, 0);
+	assert_cache_matches_storage();
+}
+
+/* -ENOENT of a message the spool did not delete still makes it scan */
+ZTEST(hio_spool, test_load_missing_not_deleted_rescans)
+{
+	hio_spool_id ids[10];
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_n(ids, ARRAY_SIZE(ids));
+	zassert_ok(hio_spool_delete(ids[5]));
+	zassert_equal(count(), 9);
+
+	/* Deleted behind the spool */
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-03-000Z"));
+	zassert_equal(hio_spool_load(ids[3], &buf), -ENOENT);
+	zassert_equal(count_scans(8), 1);
+
+	/* Never stored, within the range */
+	zassert_equal(hio_spool_load(ids[4] + 1, &buf), -ENOENT);
+	zassert_equal(count_scans(8), 1);
+}
+
+/* The spool remembers the last 4 deletes */
+ZTEST(hio_spool, test_deleted_ring_overflow_rescans)
+{
+	hio_spool_id ids[10];
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_n(ids, ARRAY_SIZE(ids));
+	zassert_equal(count(), 10);
+
+	/* Not the oldest one: below it, -ENOENT says nothing new anyway */
+	for (int i = 1; i <= 5; i++) {
+		zassert_ok(hio_spool_delete(ids[i]));
+	}
+
+	zassert_equal(hio_spool_load(ids[2], &buf), -ENOENT);
+	zassert_equal(count_scans(5), 0);
+
+	zassert_equal(hio_spool_load(ids[1], &buf), -ENOENT);
+	zassert_equal(count_scans(5), 1);
+}
+
+/* Delete the `n` oldest messages in order, as the drain does: peek, then
+ * read after the message it deleted */
+static void drain(int n)
+{
+	hio_spool_id id = peek();
+
+	for (int i = 0; i < n; i++) {
+		zassert_ok(hio_spool_delete(id));
+
+		if (i + 1 < n) {
+			id = read_after(id);
+		}
+	}
+}
+
+/* The deletes of a drain stay below the oldest message (its walk from the
+ * deleted one finds the next oldest): they leave the ring to the deletes out
+ * of order */
+ZTEST(hio_spool, test_drain_deletes_keep_ring)
+{
+	hio_spool_id ids[10];
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_n(ids, ARRAY_SIZE(ids));
+	zassert_equal(count(), 10);
+
+	/* Out of order, as the send of the newest message */
+	zassert_ok(hio_spool_delete(ids[9]));
+
+	drain(6);
+
+	zassert_equal(hio_spool_load(ids[9], &buf), -ENOENT);
+	zassert_equal(hio_spool_load(ids[0], &buf), -ENOENT);
+	zassert_equal(hio_spool_load(ids[5], &buf), -ENOENT);
+	zassert_equal(count_scans(3), 0);
+	assert_cache_matches_storage();
+}
+
+/* After a drain, a message deleted behind the spool still makes it scan */
+ZTEST(hio_spool, test_drain_then_delete_behind_rescans)
+{
+	hio_spool_id ids[10];
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_n(ids, ARRAY_SIZE(ids));
+	zassert_equal(count(), 10);
+
+	drain(6);
+
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-07-000Z"));
+	zassert_equal(hio_spool_load(ids[7], &buf), -ENOENT);
+	zassert_equal(count_scans(3), 1);
+}
+
+/* An export that deletes every message it listed, oldest first: on the empty
+ * spool -ENOENT of any message is what the cache says (the deleted oldest one
+ * is not remembered) - no scan */
+ZTEST(hio_spool, test_drain_to_empty_no_rescan)
+{
+	hio_spool_id ids[3];
+	int64_t stored_at;
+	int scans;
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_abc(ids);
+
+	/* List first, then delete - the export path, not drain() */
+	assert_listed(NULL, LIST_MAX, ids, 3);
+
+	for (int i = 0; i < 3; i++) {
+		zassert_ok(hio_spool_delete(ids[i]));
+	}
+
+	scans = m_scans;
+	zassert_equal(hio_spool_load(ids[0], &buf), -ENOENT);
+	zassert_equal(hio_spool_get_stored_at(ID_MISSING, &stored_at), -ENOENT);
+	zassert_equal(count(), 0);
+	g_stub_rtc_ts = TS_BASE_S + 3;
+	save("D", NULL);
+	zassert_equal(m_scans - scans, 0);
+	assert_cache_matches_storage();
+}
+
+/* A walk from above the deleted oldest message does not start below every
+ * stored one: its first message is not the oldest one */
+ZTEST(hio_spool, test_walk_above_unknown_oldest_no_take)
+{
+	hio_spool_id ids[5];
+
+	save_n(ids, ARRAY_SIZE(ids));
+	zassert_equal(peek(), ids[0]);
+
+	zassert_ok(hio_spool_delete(ids[0]));
+	zassert_equal(read_after(ids[2]), ids[3]);
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(count(), 4);
+
+	zassert_ok(hio_spool_delete(ids[1]));
+	assert_listed(&ids[2], LIST_MAX, &ids[3], 2);
+	zassert_equal(peek(), ids[2]);
+	zassert_equal(count(), 3);
+	assert_cache_matches_storage();
+}
+
+/* A walk from below every stored message takes its first one as the oldest:
+ * the next peek reads nothing */
+ZTEST(hio_spool, test_walk_below_unknown_oldest_takes_it)
+{
+	hio_spool_id ids[5];
+	hio_spool_id after;
+	int readdirs;
+
+	save_n(ids, ARRAY_SIZE(ids));
+
+	/* A bound below the deleted oldest message */
+	zassert_ok(hio_spool_delete(ids[0]));
+	after = ids[0] - 1;
+	assert_listed(&after, LIST_MAX, &ids[1], 4);
+	readdirs = m_readdirs;
+	zassert_equal(peek(), ids[1]);
+	zassert_equal(m_readdirs - readdirs, 0, "peek walks the directory");
+
+	/* No bound */
+	zassert_ok(hio_spool_delete(ids[1]));
+	assert_listed(NULL, 2, &ids[2], 2);
+	readdirs = m_readdirs;
+	zassert_equal(peek(), ids[2]);
+	zassert_equal(m_readdirs - readdirs, 0, "peek walks the directory");
+
+	zassert_equal(count(), 3);
+	assert_cache_matches_storage();
+}
+
+/* A walk from below every stored message whose first one is outside the known
+ * range: the storage changed behind the spool - it is read again */
+ZTEST(hio_spool, test_walk_take_outside_range_rescans)
+{
+	hio_spool_id ids[3];
+
+	save_abc(ids);
+
+	/* Older than the deleted oldest message, added behind the spool */
+	zassert_ok(hio_spool_delete(ids[0]));
+	create_raw_file("2025-12-31T23-59-59-000Z", "early", 5);
+
+	const hio_spool_id want[] = {ID_BASE - 1000, ids[1], ids[2]};
+
+	assert_listed(NULL, LIST_MAX, want, 3);
+	zassert_equal(count_scans(3), 1);
+	zassert_equal(peek(), ID_BASE - 1000);
+
+	/* Above the newest one, the others deleted behind the spool; the walk of
+	 * the drain from the deleted oldest message */
+	zassert_ok(hio_spool_delete(ID_BASE - 1000));
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-01-000Z"));
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-02-000Z"));
+	create_raw_file("2026-01-01T00-00-09-000Z", "late", 4);
+	zassert_equal(read_after(ID_BASE - 1000), ID_BASE + 9000);
+	zassert_equal(count_scans(1), 1);
+	zassert_equal(peek(), ID_BASE + 9000);
+	assert_cache_matches_storage();
+}
+
+/* A walk from below every stored message that finds none while the cache
+ * counts some: the storage changed behind the spool - it is read again */
+ZTEST(hio_spool, test_walk_finds_none_counted_rescans)
+{
+	hio_spool_id ids[3], d, id;
+
+	save_abc(ids);
+
+	/* Not below the oldest message: the cache cannot tell, no scan */
+	zassert_ok(hio_spool_delete(ids[2]));
+	assert_list_enoent(&ids[1]);
+	zassert_equal(count_scans(2), 0);
+
+	/* No bound */
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-00-000Z"));
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-01-000Z"));
+	assert_list_enoent(NULL);
+	zassert_equal(count_scans(0), 1);
+
+	/* The walk of the drain from the deleted oldest message */
+	g_stub_rtc_ts = TS_BASE_S + 3;
+	save("D", &d);
+	save("E", NULL);
+	zassert_ok(hio_spool_delete(d));
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-03-001Z"));
+	zassert_equal(hio_spool_read_after(d, &id), -ENOENT);
+	zassert_equal(count_scans(0), 1);
+	assert_cache_matches_storage();
+}
+
+/* A delete the spool does not remember: its -ENOENT makes it scan */
+static void assert_delete_forgotten(bool reboot_first)
+{
+	hio_spool_id ids[10];
+	HIO_BUF_DEFINE(buf, 64);
+
+	save_n(ids, ARRAY_SIZE(ids));
+
+	if (reboot_first) {
+		hio_spool_test_reboot();
+	}
+
+	zassert_ok(hio_spool_delete(ids[4]));
+
+	if (!reboot_first) {
+		hio_spool_test_reboot();
+	}
+
+	zassert_equal(count_scans(9), 1);
+
+	zassert_equal(hio_spool_load(ids[4], &buf), -ENOENT);
+	zassert_equal(count_scans(9), 1);
+}
+
+/* A delete the cache did not count (it was not valid) is not remembered */
+ZTEST(hio_spool, test_deleted_ring_invalid_cache_not_recorded)
+{
+	assert_delete_forgotten(true);
+}
+
+/* The deletes it remembers are gone after a reboot */
+ZTEST(hio_spool, test_deleted_ring_cleared_by_reboot)
+{
+	assert_delete_forgotten(false);
+}
+
 ZTEST(hio_spool, test_id_grows_after_drain)
 {
 	hio_spool_id a, b, c, d, id;
@@ -1642,8 +2133,8 @@ ZTEST(hio_spool, test_id_grows_after_invalidation)
 	save("A", &a);
 	zassert_ok(hio_spool_delete(a));
 
-	/* A delete the cache cannot explain invalidates it, the spool is empty */
-	zassert_equal(hio_spool_delete(a + 1000), -ENOENT);
+	/* A storage error invalidates the cache, the spool is empty */
+	forget_cache();
 
 	/* The clock steps back: the rescan must not bring the identifier of the
 	 * deleted message back */
@@ -1863,20 +2354,6 @@ ZTEST(hio_spool, test_readdir_sorted)
 	zassert_equal(n, SORTED_COUNT);
 }
 
-/* Save SORTED_COUNT messages one second apart */
-static void save_sorted_count(hio_spool_id ids[SORTED_COUNT])
-{
-	char msg[16];
-
-	g_hio_spool_config.size = SORTED_COUNT;
-
-	for (int i = 0; i < SORTED_COUNT; i++) {
-		g_stub_rtc_ts = TS_BASE_S + i;
-		snprintf(msg, sizeof(msg), "message %d", i);
-		save(msg, &ids[i]);
-	}
-}
-
 ZTEST(hio_spool, test_peek_after_drop_reads_one_entry)
 {
 	static hio_spool_id ids[SORTED_COUNT];
@@ -1885,7 +2362,7 @@ ZTEST(hio_spool, test_peek_after_drop_reads_one_entry)
 	uint32_t reads, walk_reads, scan_reads;
 	int readdirs;
 
-	save_sorted_count(ids);
+	save_n(ids, SORTED_COUNT);
 
 	/* The oldest message deleted: the next oldest one is the first entry
 	 * of the directory, the walk reads that one entry */
@@ -1928,7 +2405,7 @@ ZTEST(hio_spool, test_read_after_early_stop)
 	uint32_t reads;
 	int readdirs;
 
-	save_sorted_count(ids);
+	save_n(ids, SORTED_COUNT);
 
 	/* The walk stops at the first entry above the bound: the second one */
 	readdirs = m_readdirs;

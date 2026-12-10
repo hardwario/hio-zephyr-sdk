@@ -15,6 +15,7 @@
 /* Zephyr includes */
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/util.h>
 
 /* Standard includes */
 #include <errno.h>
@@ -59,6 +60,35 @@ static struct {
 	hio_spool_id newest;
 } m_cache;
 
+/* The last messages deleted out of order (not the known oldest one, see
+ * cache_remove()) whose delete the cache counted, so that -ENOENT of one of
+ * them (e.g. a message listed by hio_spool_list_after() and deleted before its
+ * load) is what the cache says and needs no scan. An identifier does not come
+ * back, and the ring is gone after a reboot like the cache. Under m_lock. */
+static struct {
+	hio_spool_id ids[4];
+	/* Deletes recorded so far; the oldest entry is overwritten first */
+	unsigned int added;
+} m_deleted;
+
+static void deleted_add(hio_spool_id id)
+{
+	m_deleted.ids[m_deleted.added++ % ARRAY_SIZE(m_deleted.ids)] = id;
+}
+
+static bool deleted_has(hio_spool_id id)
+{
+	size_t len = MIN(m_deleted.added, ARRAY_SIZE(m_deleted.ids));
+
+	for (size_t i = 0; i < len; i++) {
+		if (m_deleted.ids[i] == id) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static void cache_invalidate(void)
 {
 	m_cache.valid = false;
@@ -80,6 +110,31 @@ static void cache_set(int count, hio_spool_id oldest, hio_spool_id newest)
 	m_cache.newest = newest;
 }
 
+/* Take `id`, the first message in the storage, as the oldest one (the cache
+ * is valid and the oldest message not known); false when it is outside the
+ * known range - the storage changed behind the spool */
+static bool cache_take_oldest(hio_spool_id id)
+{
+	if (id <= m_cache.oldest || id > m_cache.newest) {
+		return false;
+	}
+
+	m_cache.oldest = id;
+	m_cache.oldest_known = true;
+
+	return true;
+}
+
+/* A walk from below every stored message (the cache is valid and counts some)
+ * gave `ret` and listed `first` first: true when the cache explains it - the
+ * oldest message known, or `first` taken as the oldest one; false on no
+ * message (-ENOENT) or a first one outside the known range - the storage
+ * changed behind the spool. Any other error is for the caller. */
+static bool cache_take_walk(int ret, const hio_spool_id *first)
+{
+	return !ret && (m_cache.oldest_known || cache_take_oldest(*first));
+}
+
 /* Make the cache valid, with the oldest message known when `need_oldest`;
  * scan the storage only when it is not valid */
 static int cache_fill(bool need_oldest)
@@ -94,21 +149,19 @@ static int cache_fill(bool need_oldest)
 		/* The count is known (not 0): the oldest message is the first
 		 * one in the storage, no scan */
 		hio_spool_id oldest;
-		ret = hio_spool_backend_oldest(&oldest);
-		if (!ret && oldest > m_cache.oldest && oldest <= m_cache.newest) {
-			m_cache.oldest = oldest;
-			m_cache.oldest_known = true;
-			return 0;
-		}
-
+		size_t n;
+		ret = hio_spool_backend_list(NULL, &oldest, 1, &n);
 		if (ret && ret != -ENOENT) {
-			LOG_ERR("Call `hio_spool_backend_oldest` failed: %d", ret);
+			LOG_ERR("Call `hio_spool_backend_list` failed: %d", ret);
 			cache_invalidate();
 			return ret;
 		}
 
-		/* No message, or one outside the known range: the storage
-		 * changed behind the spool - scan it */
+		if (cache_take_walk(ret, &oldest)) {
+			return 0;
+		}
+
+		/* The storage changed behind the spool - scan it */
 	}
 
 	struct hio_spool_backend_scan scan;
@@ -137,11 +190,15 @@ static void cache_add(hio_spool_id id)
 }
 
 /* `id` is older than every stored message (e.g. dropped by a save while the
- * caller held it) */
+ * caller held it), any `id` when there is none */
 static bool cache_below_oldest(hio_spool_id id)
 {
-	if (!m_cache.valid || !m_cache.count) {
+	if (!m_cache.valid) {
 		return false;
+	}
+
+	if (!m_cache.count) {
+		return true;
 	}
 
 	return m_cache.oldest_known ? id < m_cache.oldest : id <= m_cache.oldest;
@@ -156,9 +213,16 @@ static void cache_remove(hio_spool_id id)
 
 	/* A message the cache does not know - the storage changed behind the
 	 * spool */
-	if (!m_cache.count || id > m_cache.newest || cache_below_oldest(id)) {
+	if (id > m_cache.newest || cache_below_oldest(id)) {
 		cache_invalidate();
 		return;
+	}
+
+	/* After this delete the known oldest message is below the oldest one
+	 * (cache_below_oldest(), also with the spool empty), so cache_error()
+	 * explains its -ENOENT without a record */
+	if (!m_cache.oldest_known || id != m_cache.oldest) {
+		deleted_add(id);
 	}
 
 	m_cache.count--;
@@ -174,7 +238,7 @@ static void cache_remove(hio_spool_id id)
 static void cache_error(hio_spool_id id, int err)
 {
 	/* What the cache says - no reason to scan */
-	if (err == -ENOENT && cache_below_oldest(id)) {
+	if (err == -ENOENT && (cache_below_oldest(id) || deleted_has(id))) {
 		return;
 	}
 
@@ -386,30 +450,46 @@ int hio_spool_peek(hio_spool_id *id)
 	return ret;
 }
 
-int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
+int hio_spool_list_after(const hio_spool_id *after, hio_spool_id *ids, size_t max, size_t *n)
 {
 	int ret;
 
-	if (!id) {
+	if (n) {
+		*n = 0;
+	}
+
+	if (!ids || !n || !max) {
 		return -EINVAL;
 	}
 
 	k_mutex_lock(&m_lock, K_FOREVER);
 
 	/* Nothing newer than the newest message, or nothing at all: no walk */
-	if (m_cache.valid && (!m_cache.count || after >= m_cache.newest)) {
-		k_mutex_unlock(&m_lock);
-		return -ENOENT;
-	}
+	if (m_cache.valid && (!m_cache.count || (after && *after >= m_cache.newest))) {
+		ret = -ENOENT;
+	} else {
+		/* A walk from below every stored message (the cache counts
+		 * some - an empty one answered above), e.g. of the drain after
+		 * it deleted the oldest one. Decided before the walk: `after`
+		 * may point into `ids`. */
+		bool from_oldest = after ? cache_below_oldest(*after) : m_cache.valid;
 
-	ret = hio_spool_backend_next(after, id);
-	if (ret && ret != -ENOENT) {
-		cache_invalidate();
+		ret = hio_spool_backend_list(after, ids, max, n);
+		if ((ret && ret != -ENOENT) || (from_oldest && !cache_take_walk(ret, ids))) {
+			cache_invalidate();
+		}
 	}
 
 	k_mutex_unlock(&m_lock);
 
 	return ret;
+}
+
+int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
+{
+	size_t n;
+
+	return hio_spool_list_after(&after, id, 1, &n);
 }
 
 int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
@@ -652,6 +732,7 @@ void hio_spool_test_reboot(void)
 {
 	k_mutex_lock(&m_lock, K_FOREVER);
 	memset(&m_cache, 0, sizeof(m_cache));
+	memset(&m_deleted, 0, sizeof(m_deleted));
 	k_mutex_unlock(&m_lock);
 }
 #endif

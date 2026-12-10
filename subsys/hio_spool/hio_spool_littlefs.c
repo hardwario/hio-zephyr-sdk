@@ -267,16 +267,17 @@ int hio_spool_backend_scan(struct hio_spool_backend_scan *scan)
 	return walk(scan_cb, scan);
 }
 
-struct first_ctx {
+struct list_ctx {
 	/* NULL: any message */
 	const hio_spool_id *after;
-	hio_spool_id id;
-	bool found;
+	hio_spool_id *ids;
+	size_t max;
+	size_t n;
 };
 
-static bool first_cb(hio_spool_id id, void *user_data)
+static bool list_cb(hio_spool_id id, void *user_data)
 {
-	struct first_ctx *ctx = user_data;
+	struct list_ctx *ctx = user_data;
 
 	/* Compare the identifiers, not the names: a bound need not name a
 	 * message */
@@ -284,41 +285,29 @@ static bool first_cb(hio_spool_id id, void *user_data)
 		return false;
 	}
 
-	ctx->id = id;
-	ctx->found = true;
+	ctx->ids[ctx->n++] = id;
 
-	return true;
+	/* The walk stops at the last message listed */
+	return ctx->n == ctx->max;
 }
 
-/* Oldest message newer than `after` (NULL: the oldest one); the walk stops at
- * it */
-static int first(const hio_spool_id *after, hio_spool_id *id)
+int hio_spool_backend_list(const hio_spool_id *after, hio_spool_id *ids, size_t max, size_t *n)
 {
 	int ret;
-	struct first_ctx ctx = {.after = after};
+	struct list_ctx ctx = {.after = after, .ids = ids, .max = max};
 
-	ret = walk(first_cb, &ctx);
+	ret = walk(list_cb, &ctx);
 	if (ret) {
 		return ret;
 	}
 
-	if (!ctx.found) {
+	if (!ctx.n) {
 		return -ENOENT;
 	}
 
-	*id = ctx.id;
+	*n = ctx.n;
 
 	return 0;
-}
-
-int hio_spool_backend_oldest(hio_spool_id *id)
-{
-	return first(NULL, id);
-}
-
-int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id)
-{
-	return first(&after, id);
 }
 
 /* Identifier and path of a new message */

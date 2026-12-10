@@ -37,13 +37,11 @@ struct hio_spool_backend_scan {
 
 int hio_spool_backend_scan(struct hio_spool_backend_scan *scan);
 
-/* Oldest message; -ENOENT when there is none. Reads the storage only up to
- * the message, not past it. */
-int hio_spool_backend_oldest(hio_spool_id *id);
-
-/* Oldest message newer than `after` (any value); -ENOENT when there is none.
- * Reads the storage only up to the message, not past it. */
-int hio_spool_backend_next(hio_spool_id after, hio_spool_id *id);
+/* Up to `max` (> 0) oldest messages newer than `after` (any value, NULL:
+ * from the oldest one), oldest first; -ENOENT when there is none. `*n` is set
+ * only on success. Reads the storage only up to the last message listed, not
+ * past it. */
+int hio_spool_backend_list(const hio_spool_id *after, hio_spool_id *ids, size_t max, size_t *n);
 
 /* Store a message under a new identifier chosen by the backend from the UTC
  * time `ts` [s] (valid), greater than `newest` (NULL: no bound). -ENOSPC

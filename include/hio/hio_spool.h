@@ -32,11 +32,11 @@ extern "C" {
  * With -1, or a `size` above what the storage holds, the spool can fill the
  * whole file system: other files on it then get -ENOSPC. The cost of some
  * calls grows with the number of stored messages, as they read the spool
- * directory: hio_spool_read_after() (so the export of all messages grows with
- * their square) and the first call that needs the state of the storage (see
- * hio_spool_preload()). With the LittleFS backend, the build fails when
- * CONFIG_HIO_SPOOL_DEFAULT_SIZE messages of one block each do not fit the
- * partition (see the Kconfig help).
+ * directory: hio_spool_read_after() and hio_spool_list_after() (so the export
+ * of all messages one by one grows with their square) and the first call that
+ * needs the state of the storage (see hio_spool_preload()). With the LittleFS
+ * backend, the build fails when CONFIG_HIO_SPOOL_DEFAULT_SIZE messages of one
+ * block each do not fit the partition (see the Kconfig help).
  *
  * With CONFIG_HIO_CLOUD_SPOOL, modify the spool only through hio_cloud_spool_*
  * (see hio_cloud.h): the cloud keeps the state of the messages it sends.
@@ -46,16 +46,17 @@ extern "C" {
  * with the file system shell) shows only after a call fails on it - e.g.
  * hio_spool_peek() gives a message deleted that way until hio_spool_load() of
  * it fails with -ENOENT. After any storage error the next call reads the
- * storage again; -ENOENT of an identifier older than the oldest message (e.g.
- * one a save dropped) and an error of the hio_spool_load_cb() callback are
- * none.
+ * storage again; -ENOENT that the state in RAM explains (no message counted,
+ * an identifier older than the oldest message, e.g. one a save dropped, or one
+ * of the last 4 messages deleted out of order through the library) and an
+ * error of the hio_spool_load_cb() callback are none.
  *
  * Stack of the calling thread (static worst case of the call graph on an
  * nRF9151 build with LittleFS on SPI NOR flash, LittleFS compaction and the
  * driver paths included, logging on): about 3.6 KiB for hio_spool_save(),
  * 3.3 KiB for hio_spool_clear(), 3.1 KiB for hio_spool_load(), 2.7 KiB for
  * hio_spool_delete() and 2.1 KiB for hio_spool_peek() / hio_spool_count() /
- * hio_spool_preload().
+ * hio_spool_preload() / hio_spool_list_after().
  */
 
 /**
@@ -140,6 +141,31 @@ int hio_spool_peek(hio_spool_id *id);
  * @retval <0 other error.
  */
 int hio_spool_read_after(hio_spool_id after, hio_spool_id *id);
+
+/**
+ * @brief Get the identifiers of up to @p max oldest messages newer than
+ *        @p after.
+ *
+ * As hio_spool_read_after() (the same bound, the same -ENOENT from RAM), but
+ * up to @p max identifiers, oldest first, for one read of the storage up to
+ * the last one listed; NULL @p after lists from the oldest one. Fewer than
+ * @p max: no newer message at the time of the call.
+ *
+ * A message listed may be gone before the caller gets to it (e.g. sent and
+ * deleted): its hio_spool_load() gives -ENOENT.
+ *
+ * @param after Bound, NULL for none; may point into @p ids (e.g. the last
+ *              identifier of the previous call).
+ * @param ids   Identifiers, oldest first.
+ * @param max   Size of @p ids (> 0).
+ * @param n     Number of identifiers in @p ids (1 to @p max), 0 on error.
+ *
+ * @retval 0 on success.
+ * @retval -EINVAL @p ids or @p n is NULL, or @p max is 0.
+ * @retval -ENOENT no message newer than @p after.
+ * @retval <0 other error.
+ */
+int hio_spool_list_after(const hio_spool_id *after, hio_spool_id *ids, size_t max, size_t *n);
 
 /**
  * @brief Append the message @p id at the current position of @p buf.
