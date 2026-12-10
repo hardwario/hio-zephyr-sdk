@@ -597,3 +597,136 @@ ZTEST(hio_cloud_spool_lfs, test_sent_slot)
 	zassert_false(hio_cloud_spool_get_sent(NULL));
 	hio_cloud_spool_unlock();
 }
+
+/* ---- Pages over the real library ---- */
+
+/* Listings by the cloud (the library lists also inside read_after, which the
+ * wrap does not see) */
+static int m_lists;
+
+int __real_hio_spool_list_after(const hio_spool_id *after, hio_spool_id *ids, size_t max,
+				size_t *n);
+
+int __wrap_hio_spool_list_after(const hio_spool_id *after, hio_spool_id *ids, size_t max,
+				size_t *n)
+{
+	m_lists++;
+
+	return __real_hio_spool_list_after(after, ids, max, n);
+}
+
+/* The end callbacks of a page */
+struct lfs_page {
+	hio_spool_id id;
+	struct out line;
+	int ends;
+	hio_spool_id end_id[HIO_CLOUD_SPOOL_PAGE_BATCH];
+	int end_err[HIO_CLOUD_SPOOL_PAGE_BATCH];
+	struct out end_line[HIO_CLOUD_SPOOL_PAGE_BATCH];
+};
+
+static struct lfs_page m_lfs_page;
+
+static int lfs_page_line_cb(const char *hex, void *user_data)
+{
+	struct lfs_page *page = user_data;
+
+	return out_cb(hex, &page->line);
+}
+
+/* No zassert here: the page holds its lock */
+static int lfs_page_end_cb(hio_spool_id id, int err, void *user_data)
+{
+	struct lfs_page *page = user_data;
+
+	if (page->ends >= HIO_CLOUD_SPOOL_PAGE_BATCH) {
+		return -ECANCELED;
+	}
+
+	page->end_id[page->ends] = id;
+	page->end_err[page->ends] = err;
+	page->end_line[page->ends] = page->line;
+	page->ends++;
+	memset(&page->line, 0, sizeof(page->line));
+
+	return 0;
+}
+
+static int lfs_page(const hio_spool_id *after, int count)
+{
+	memset(&m_lfs_page, 0, sizeof(m_lfs_page));
+
+	return hio_cloud_spool_read_page(after, count, K_SECONDS(1), K_SECONDS(60),
+					 &m_lfs_page.id, lfs_page_line_cb, lfs_page_end_cb,
+					 &m_lfs_page);
+}
+
+/* The page holds the lines of the test messages @p first.. in order */
+static void assert_lfs_page(const hio_spool_id *ids, int first, int count)
+{
+	zassert_equal(m_lfs_page.ends, count, "%d lines", m_lfs_page.ends);
+
+	for (int i = 0; i < count; i++) {
+		zassert_equal(m_lfs_page.end_id[i], ids[first + i], "line %d", i);
+		zassert_ok(m_lfs_page.end_err[i], "line %d", i);
+		assert_fake_line(&m_lfs_page.end_line[i], first + i, ids[first + i]);
+	}
+}
+
+/* One walk of the directory a page, at most HIO_CLOUD_SPOOL_PAGE_BATCH lines */
+ZTEST(hio_cloud_spool_lfs, test_lfs_page_batches)
+{
+	static hio_spool_id ids[70];
+
+	g_hio_spool_config.size = 100;
+	zassert_ok(hio_cloud_spool_fake(ARRAY_SIZE(ids), K_SECONDS(10)));
+	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
+
+	m_lists = 0;
+
+	zassert_ok(lfs_page(NULL, INT_MAX));
+	assert_lfs_page(ids, 0, HIO_CLOUD_SPOOL_PAGE_BATCH);
+	zassert_equal(m_lists, 1);
+
+	zassert_ok(lfs_page(&ids[HIO_CLOUD_SPOOL_PAGE_BATCH - 1], INT_MAX));
+	assert_lfs_page(ids, HIO_CLOUD_SPOOL_PAGE_BATCH,
+			ARRAY_SIZE(ids) - HIO_CLOUD_SPOOL_PAGE_BATCH);
+	zassert_equal(m_lists, 2);
+
+	zassert_ok(lfs_page(&ids[ARRAY_SIZE(ids) - 1], INT_MAX));
+	zassert_equal(m_lfs_page.ends, 0);
+	zassert_equal(m_lists, 3);
+	zassert_equal(count_files(NULL), ARRAY_SIZE(ids));
+}
+
+/* A full batch of two left out (the message sent, an empty one in flight):
+ * the relist passes the last identifier of the batch in the buffer it lists
+ * into, which the library allows (hio_spool_list_after()) */
+ZTEST(hio_cloud_spool_lfs, test_lfs_page_relist_after_batch)
+{
+	hio_spool_id ids[4];
+
+	/* sent < empty < test messages 0, 1: identifiers only grow, so the
+	 * empty file is named after the newest one and read in before the
+	 * second fake() */
+	zassert_ok(hio_cloud_spool_fake(1, K_SECONDS(1)));
+	add_empty_file(RTC_TS + 1);
+	hio_spool_test_reboot();
+	zassert_ok(hio_cloud_spool_fake(2, K_SECONDS(1)));
+	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
+	zassert_equal(ids[1], (RTC_TS + 1) * 1000);
+
+	zassert_ok(hio_cloud_spool_lock(K_NO_WAIT));
+	hio_cloud_spool_set_sent(&ids[0]);
+	hio_cloud_spool_set_inflight(&ids[1]);
+	hio_cloud_spool_unlock();
+
+	m_lists = 0;
+
+	/* Test messages 0 and 1 of the second fake() */
+	zassert_ok(lfs_page(NULL, 2));
+	assert_lfs_page(&ids[2], 0, 2);
+	zassert_equal(m_lists, 2);
+	/* The empty message in flight stays */
+	zassert_equal(count_files(NULL), ARRAY_SIZE(ids));
+}

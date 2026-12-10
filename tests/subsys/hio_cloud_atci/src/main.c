@@ -16,6 +16,7 @@
 
 /* Standard includes */
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -393,8 +394,8 @@ ZTEST(hio_cloud_atci, test_fake_range)
 
 ZTEST(hio_cloud_atci, test_test_cmd)
 {
-	at_expect("AT$SPOOL=?",
-		  "$SPOOL: (\"read\",\"pop\",\"delete\",\"clear\",\"fake\")\r\nOK\r\n");
+	at_expect("AT$SPOOL=?", "$SPOOL: (\"read\",\"export\",\"pop\",\"delete\",\"clear\","
+				"\"fake\")\r\nOK\r\n");
 }
 
 ZTEST(hio_cloud_atci, test_unknown_subcommand)
@@ -424,4 +425,130 @@ ZTEST(hio_cloud_atci, test_bad_arguments)
 	g_stub.ret = -ENOENT;
 	at_expect("AT$SPOOL=\"read\",18446744073709551615", "OK\r\n");
 	zassert_equal(g_stub.after, UINT64_MAX);
+}
+
+/* ---- AT$SPOOL="export" ---- */
+
+/* The line of the message @p id of the test vector */
+#define EXPORT_LINE(id) "$SPOOL: " id ",\"" STUB_LINE_VECTOR "\"\r\n"
+
+ZTEST(hio_cloud_atci, test_export_lines)
+{
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(2, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(3, STUB_LINE_VECTOR, 0, false);
+
+	at_expect("AT$SPOOL=\"export\"",
+		  EXPORT_LINE("1") EXPORT_LINE("2") EXPORT_LINE("3") "OK\r\n");
+
+	zassert_equal(g_stub.page_calls, 1);
+	zassert_false(g_stub.after_set, "export without <id> must start at the oldest");
+	zassert_equal(g_stub.page_count, INT_MAX);
+	zassert_true(K_TIMEOUT_EQ(g_stub.timeout, K_SECONDS(30)), "lock timeout must be 30 s");
+	zassert_true(K_TIMEOUT_EQ(g_stub.page_time, K_SECONDS(5)), "page time must be 5 s");
+}
+
+ZTEST(hio_cloud_atci, test_export_count_and_id)
+{
+	at_expect("AT$SPOOL=\"export\",20,1763461760000", "OK\r\n");
+
+	zassert_equal(g_stub.page_calls, 1);
+	zassert_equal(g_stub.page_count, 20);
+	zassert_true(g_stub.after_set);
+	zassert_equal(g_stub.after, STUB_ID_VECTOR);
+
+	/* Only the count; one above INT_MAX is cut to it */
+	at_expect("AT$SPOOL=\"export\",1", "OK\r\n");
+	zassert_equal(g_stub.page_count, 1);
+	zassert_false(g_stub.after_set);
+
+	at_expect("AT$SPOOL=\"export\",2147483648", "OK\r\n");
+	zassert_equal(g_stub.page_count, INT_MAX);
+}
+
+ZTEST(hio_cloud_atci, test_export_after_max)
+{
+	at_expect("AT$SPOOL=\"export\",5,18446744073709551615", "OK\r\n");
+
+	zassert_equal(g_stub.page_calls, 1);
+	zassert_true(g_stub.after_set);
+	zassert_equal(g_stub.after, UINT64_MAX);
+	zassert_equal(g_stub.page_count, 5);
+}
+
+ZTEST(hio_cloud_atci, test_export_empty)
+{
+	at_expect("AT$SPOOL=\"export\"", "OK\r\n");
+
+	zassert_equal(g_stub.page_calls, 1);
+}
+
+ZTEST(hio_cloud_atci, test_export_marker_continues)
+{
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(2, NULL, -EBADMSG, false);
+	stub_page_add(3, STUB_LINE_VECTOR, 0, false);
+
+	at_expect("AT$SPOOL=\"export\"",
+		  EXPORT_LINE("1") "$SPOOL: 2,\"\"\r\n" EXPORT_LINE("3") "OK\r\n");
+}
+
+/* An error of the device after lines: no marker */
+ZTEST(hio_cloud_atci, test_export_fatal_after_lines)
+{
+	char expected[256];
+
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(2, NULL, -ENODEV, true);
+
+	snprintf(expected, sizeof(expected), EXPORT_LINE("1") "%s", error_text(-ENODEV));
+	at_expect("AT$SPOOL=\"export\"", expected);
+}
+
+/* A line cut short by an error: closed, and no marker */
+ZTEST(hio_cloud_atci, test_export_fatal_mid_line_closed)
+{
+	/* Also errors that end the page only after output (-EFAULT, -ENOENT) */
+	static const int errs[] = {-EIO, -EFAULT, -ENOENT};
+	char expected[256];
+
+	for (size_t i = 0; i < ARRAY_SIZE(errs); i++) {
+		stub_reset();
+		stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+		stub_page_add(2, STUB_LINE_VECTOR STUB_LINE_VECTOR, errs[i], true);
+		g_stub.page[1].pieces = 1;
+
+		snprintf(expected, sizeof(expected), EXPORT_LINE("1") EXPORT_LINE("2") "%s",
+			 error_text(errs[i]));
+		at_expect("AT$SPOOL=\"export\"", expected);
+	}
+}
+
+ZTEST(hio_cloud_atci, test_export_lock_timeout)
+{
+	g_stub.ret = -EAGAIN;
+
+	at_expect("AT$SPOOL=\"export\"", error_text(-EAGAIN));
+}
+
+ZTEST(hio_cloud_atci, test_export_invalid_args)
+{
+	static const char *const cmds[] = {
+		"AT$SPOOL=\"export\",0",
+		"AT$SPOOL=\"export\",-1",
+		"AT$SPOOL=\"export\",x",
+		"AT$SPOOL=\"export\",",
+		"AT$SPOOL=\"export\",,1",
+		"AT$SPOOL=\"export\",2,",
+		"AT$SPOOL=\"export\",2,abc",
+		"AT$SPOOL=\"export\",2,1,3",
+		"AT$SPOOL=\"export\",1,18446744073709551616",
+		"AT$SPOOL=\"export\",1x",
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(cmds); i++) {
+		at_expect(cmds[i], error_text(-EINVAL));
+	}
+
+	zassert_equal(g_stub.page_calls, 0);
 }

@@ -41,7 +41,8 @@ static int m_fail[FAKE_SPOOL_FN_COUNT];
 
 static const char m_log_letter[FAKE_SPOOL_FN_COUNT] = {
 	[FAKE_SPOOL_SAVE] = 'S',          [FAKE_SPOOL_PEEK] = 'P',
-	[FAKE_SPOOL_READ_AFTER] = 'R',    [FAKE_SPOOL_LOAD] = 'L',
+	[FAKE_SPOOL_READ_AFTER] = 'R',    [FAKE_SPOOL_LIST_AFTER] = 'A',
+	[FAKE_SPOOL_LOAD] = 'L',
 	[FAKE_SPOOL_LOAD_CB] = 'B',       [FAKE_SPOOL_POP] = 'O',
 	[FAKE_SPOOL_DELETE] = 'D',        [FAKE_SPOOL_COUNT] = 'N',
 	[FAKE_SPOOL_CLEAR] = 'C',         [FAKE_SPOOL_CLEAR_KEEP] = 'K',
@@ -322,6 +323,14 @@ int hio_spool_peek(hio_spool_id *id)
 	return ret;
 }
 
+/* The error of g_fake_spool.id_hook for @p fn on @p id, 0 without one */
+static int id_hook(enum fake_spool_fn fn, hio_spool_id id)
+{
+	int (*hook)(enum fake_spool_fn fn, hio_spool_id id) = g_fake_spool.id_hook;
+
+	return hook ? hook(fn, id) : 0;
+}
+
 int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
 {
 	k_mutex_lock(&m_lock, K_FOREVER);
@@ -333,6 +342,50 @@ int hio_spool_read_after(hio_spool_id after, hio_spool_id *id)
 
 		if (s) {
 			*id = s->msg.id;
+		} else {
+			ret = -ENOENT;
+		}
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_list_after(const hio_spool_id *after, hio_spool_id *ids, size_t max, size_t *n)
+{
+	/* Before the hook and the listing: it may point into ids */
+	hio_spool_id bound = after ? *after : 0;
+	int err = id_hook(FAKE_SPOOL_LIST_AFTER, bound);
+
+	if (n) {
+		*n = 0;
+	}
+
+	if (!ids || !n || !max) {
+		return -EINVAL;
+	}
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_LIST_AFTER);
+
+	g_fake_spool.list_max = max;
+
+	if (!ret) {
+		ret = err;
+	}
+
+	if (!ret) {
+		size_t count = 0;
+
+		for (struct slot *s = first_after(bound); s && count < max;
+		     s = first_after(s->msg.id)) {
+			ids[count++] = s->msg.id;
+		}
+
+		if (count) {
+			*n = count;
 		} else {
 			ret = -ENOENT;
 		}
@@ -357,14 +410,6 @@ static int load_locked(struct slot *s, struct hio_buf *buf)
 	}
 
 	return 0;
-}
-
-/* The error of g_fake_spool.id_hook for @p fn on @p id, 0 without one */
-static int id_hook(enum fake_spool_fn fn, hio_spool_id id)
-{
-	int (*hook)(enum fake_spool_fn fn, hio_spool_id id) = g_fake_spool.id_hook;
-
-	return hook ? hook(fn, id) : 0;
 }
 
 int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
@@ -392,9 +437,16 @@ int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
 
 int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
 {
+	int err = id_hook(FAKE_SPOOL_LOAD_CB, id);
+
 	k_mutex_lock(&m_lock, K_FOREVER);
 
 	int ret = enter(FAKE_SPOOL_LOAD_CB);
+
+	if (!ret) {
+		ret = err;
+	}
+
 	struct slot *s = ret ? NULL : find(id);
 
 	if (!ret && !s) {
@@ -410,6 +462,11 @@ int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
 		ret = cb(&s->data[off], MIN(CHUNK_SIZE, s->msg.len - off), user_data);
 		if (ret > 0) {
 			ret = 0;
+		}
+
+		/* E.g. a bad read of the flash in the middle of a message */
+		if (!ret && g_fake_spool.calls[FAKE_SPOOL_LOAD_CB] == g_fake_spool.late_load) {
+			ret = g_fake_spool.late_err;
 		}
 	}
 

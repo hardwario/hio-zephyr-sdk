@@ -23,6 +23,7 @@
 
 /* Standard includes */
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -89,6 +90,13 @@ struct spool_line {
 	bool open;
 };
 
+/* The line of a message that cannot be exported now, to skip (read after it);
+ * not to delete but after an error of its content */
+static int spool_marker(const struct hio_atci *atci, hio_spool_id id)
+{
+	return hio_atci_printfln(atci, "$SPOOL: %llu,\"\"", (unsigned long long)id);
+}
+
 /* The prefix goes with the first piece, so nothing is printed before the
  * export writes the line out (the export sets the identifier before it) */
 static int spool_line_cb(const char *hex, void *user_data)
@@ -125,14 +133,48 @@ static int spool_export(const struct hio_atci *atci, const hio_spool_id *after, 
 		 * is whole */
 		hio_atci_println(atci, "\"");
 	} else if (ret && id != HIO_CLOUD_SPOOL_ID_NONE && hio_cloud_spool_msg_err(ret)) {
-		/* The message that cannot be exported now, to skip (read after
-		 * it) */
-		hio_atci_printfln(atci, "$SPOOL: %llu,\"\"", (unsigned long long)id);
+		spool_marker(atci, id);
 	}
 
 	/* Empty spool, nothing newer than <id> */
 	if (ret == -ENOENT && id == HIO_CLOUD_SPOOL_ID_NONE) {
 		return 0;
+	}
+
+	return spool_result(atci, ret);
+}
+
+/* Closes the line of a page, or writes the marker of a message that cannot
+ * be exported now */
+static int spool_page_end_cb(hio_spool_id id, int err, void *user_data)
+{
+	struct spool_line *line = user_data;
+
+	if (!err) {
+		line->open = false;
+
+		return hio_atci_println(line->atci, "\"");
+	}
+
+	return spool_marker(line->atci, id);
+}
+
+/* AT$SPOOL="export"[,<count>[,<id>]]; not inlined, so that its frame is not
+ * under the other subcommands (see HIO_CLOUD_SPOOL_CMD_STACK_SIZE) */
+static __noinline int spool_page(const struct hio_atci *atci, const hio_spool_id *after,
+				 int count)
+{
+	hio_spool_id id = HIO_CLOUD_SPOOL_ID_NONE;
+	struct spool_line line = {.atci = atci, .id = &id};
+	int ret;
+
+	ret = hio_cloud_spool_read_page(after, count, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT,
+					HIO_CLOUD_SPOOL_EXPORT_PAGE_TIME, &id, spool_line_cb,
+					spool_page_end_cb, &line);
+
+	/* A line cut short by an error; the page stops without a marker */
+	if (line.open) {
+		hio_atci_println(atci, "\"");
 	}
 
 	return spool_result(atci, ret);
@@ -159,6 +201,28 @@ static int at_spool_set(const struct hio_atci *atci, char *argv)
 		}
 
 		return spool_export(atci, &id, false);
+	}
+
+	if (!strcmp(cmd, "export")) {
+		const hio_spool_id *after = NULL;
+		long count = INT_MAX;
+
+		if (!hio_tok_end(p)) {
+			p = hio_tok_num(hio_tok_sep(p), &def, &count);
+			if (!p || !def || count < 1) {
+				return spool_result(atci, -EINVAL);
+			}
+		}
+
+		if (!hio_tok_end(p)) {
+			if (!hio_cloud_spool_parse_id(hio_tok_sep(p), &id)) {
+				return spool_result(atci, -EINVAL);
+			}
+
+			after = &id;
+		}
+
+		return spool_page(atci, after, (int)MIN(count, INT_MAX));
 	}
 
 	if (!strcmp(cmd, "pop")) {
@@ -225,15 +289,17 @@ static int at_spool_read(const struct hio_atci *atci)
 
 static int at_spool_test(const struct hio_atci *atci)
 {
-	hio_atci_println(atci, "$SPOOL: (\"read\",\"pop\",\"delete\",\"clear\",\"fake\")");
+	hio_atci_println(atci,
+			 "$SPOOL: (\"read\",\"export\",\"pop\",\"delete\",\"clear\",\"fake\")");
 
 	return 0;
 }
 
 HIO_ATCI_CMD_REGISTER(spool, "$SPOOL", CONFIG_HIO_CLOUD_ATCI_CMD_AUTH_FLAGS, NULL, at_spool_set,
 		      at_spool_read, at_spool_test,
-		      "Spool of unsent messages: ?=count,size; \"read\"[,<id>], \"pop\", "
-		      "\"delete\",<id>, \"clear\", \"fake\"[,<count>]. Delete a message before "
-		      "uploading its line.");
+		      "Spool of unsent messages: ?=count,size; \"read\"[,<id>], "
+		      "\"export\"[,<count>[,<id>]], \"pop\", \"delete\",<id>, \"clear\", "
+		      "\"fake\"[,<count>]. Upload a line without a duplicate only after the "
+		      "delete of its message succeeded.");
 
 #endif /* CONFIG_HIO_CLOUD_SPOOL */

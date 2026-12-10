@@ -18,6 +18,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/ztest.h>
 
 /* Standard includes */
 #include <errno.h>
@@ -33,6 +34,46 @@ void stub_reset(void)
 	memset(&g_stub, 0, sizeof(g_stub));
 }
 
+void stub_page_add(hio_spool_id id, const char *line, int err, bool fatal)
+{
+	zassert_true(g_stub.page_len < STUB_PAGE_MAX, "stubbed page full");
+
+	g_stub.page[g_stub.page_len++] =
+		(struct stub_page_msg){.id = id, .line = line, .err = err, .fatal = fatal};
+}
+
+/* Passes @p line to @p cb in pieces of at most 64 characters, only @p pieces
+ * of them (0: all); the error of the callback stops it */
+static int stub_line(const char *line, int pieces, hio_cloud_spool_line_cb cb, void *user_data)
+{
+	size_t len = strlen(line);
+	int n = 0;
+
+	for (size_t off = 0; off < len; off += 64, n++) {
+		char piece[64 + 1];
+		size_t piece_len = MIN(64, len - off);
+
+		if (pieces && n == pieces) {
+			return 0;
+		}
+
+		if (g_stub.hook) {
+			g_stub.hook(n);
+		}
+
+		memcpy(piece, &line[off], piece_len);
+		piece[piece_len] = '\0';
+
+		int ret = cb(piece, user_data);
+		if (ret) {
+			g_stub.cb_ret = ret;
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
 /* Mirrors the export functions: *id once a message is picked, then the line
  * in pieces of at most 64 characters, stopping at an error of the callback */
 static int stub_export(hio_spool_id *id, hio_cloud_spool_line_cb cb, void *user_data)
@@ -42,29 +83,52 @@ static int stub_export(hio_spool_id *id, hio_cloud_spool_line_cb cb, void *user_
 	}
 
 	if (g_stub.line) {
-		size_t len = strlen(g_stub.line);
-		int n = 0;
+		int ret = stub_line(g_stub.line, g_stub.pieces, cb, user_data);
+		if (ret) {
+			return ret;
+		}
+	}
 
-		for (size_t off = 0; off < len; off += 64, n++) {
-			char piece[64 + 1];
-			size_t piece_len = MIN(64, len - off);
+	return g_stub.ret;
+}
 
-			if (g_stub.pieces && n == g_stub.pieces) {
-				return g_stub.ret;
-			}
+/* Mirrors the page: for each message of g_stub.page *id unset, then set
+ * before its line, and the end callback unless it ends the page */
+int hio_cloud_spool_read_page(const hio_spool_id *after, int count, k_timeout_t lock_timeout,
+			      k_timeout_t page_time, hio_spool_id *id, hio_cloud_spool_line_cb cb,
+			      hio_cloud_spool_end_cb end_cb, void *user_data)
+{
+	g_stub.page_calls++;
+	g_stub.after_set = after != NULL;
+	if (after) {
+		g_stub.after = *after;
+	}
+	g_stub.page_count = count;
+	g_stub.timeout = lock_timeout;
+	g_stub.page_time = page_time;
 
-			if (g_stub.hook) {
-				g_stub.hook(n);
-			}
+	for (int i = 0; i < g_stub.page_len; i++) {
+		const struct stub_page_msg *msg = &g_stub.page[i];
+		int ret;
 
-			memcpy(piece, &g_stub.line[off], piece_len);
-			piece[piece_len] = '\0';
+		*id = HIO_CLOUD_SPOOL_ID_NONE;
 
-			int ret = cb(piece, user_data);
+		if (msg->line) {
+			*id = msg->id;
+
+			ret = stub_line(msg->line, msg->pieces, cb, user_data);
 			if (ret) {
-				g_stub.cb_ret = ret;
 				return ret;
 			}
+		}
+
+		if (msg->fatal) {
+			return msg->err;
+		}
+
+		ret = end_cb(msg->id, msg->err, user_data);
+		if (ret < 0) {
+			return ret;
 		}
 	}
 

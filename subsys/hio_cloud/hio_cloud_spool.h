@@ -34,14 +34,23 @@ extern "C" {
 /* Smallest stack [B] of a thread running the AT$SPOOL and `cloud spool`
  * commands (the ATCI thread, the thread of a shell backend), which make the
  * spool calls in that thread. The deepest one is hio_spool_save() of `fake`,
- * about 3.6 KiB (static worst case, see hio_spool.h); the export needs
- * hio_spool_load() (about 3.1 KiB) plus its line (hash, hex buffer, the line
- * callback and the output of the ATCI or the shell). The rest, about 0.4 KiB,
- * is for the frames of the command and of the ATCI or shell core. */
+ * about 3.6 KiB (static worst case, see hio_spool.h); the export (read, pop,
+ * hio_cloud_spool_read_page()) needs hio_spool_load() (about 3.1 KiB) plus
+ * its line (hash, hex buffer, the line callback and the output of the ATCI or
+ * the shell). The rest, about 0.4 KiB, is for the frames of the command and
+ * of the ATCI or shell core; the identifiers of a page are static. */
 #define HIO_CLOUD_SPOOL_CMD_STACK_SIZE 4096
 
 /* Largest number of test messages of hio_cloud_spool_fake() */
 #define HIO_CLOUD_SPOOL_FAKE_MAX 100
+
+/* Most lines of one page of hio_cloud_spool_read_page(): the identifiers it
+ * lists from the spool in one walk (a static buffer of 8 B each) */
+#define HIO_CLOUD_SPOOL_PAGE_BATCH 64
+
+/* Time limit of a page of AT$SPOOL="export" and `cloud spool export`, from
+ * the end of its first listing */
+#define HIO_CLOUD_SPOOL_EXPORT_PAGE_TIME K_SECONDS(5)
 
 /* An identifier no stored message has (LittleFS backend: UTC time of the save
  * in milliseconds). The commands start an export with it, to tell whether the
@@ -173,6 +182,57 @@ int hio_cloud_spool_render(uint32_t sn, const uint8_t token[16], int64_t stored_
  * @retval <0      The error of hio_spool_save(); the messages before are
  *                 stored. */
 int hio_cloud_spool_fake(int count, k_timeout_t timeout);
+
+/* Called after each exported message of hio_cloud_spool_read_page(), without
+ * the spool lock: @p err is 0 when the whole line of @p id went to the line
+ * callback, or the error of a message that cannot be exported now (nothing of
+ * its line went out, see hio_cloud_spool_msg_err()). A negative return stops
+ * the page with it; a positive one is taken as 0. */
+typedef int (*hio_cloud_spool_end_cb)(hio_spool_id id, int err, void *user_data);
+
+/* Writes out one page of export lines: the stored messages newer than
+ * @p after (NULL: from the oldest one), oldest first, at most @p count of
+ * them and at most HIO_CLOUD_SPOOL_PAGE_BATCH. The page lists the identifiers
+ * in one walk of the spool, without the spool lock, then writes out each
+ * message with the spool lock held, as hio_cloud_spool_read() does, and calls
+ * @p end_cb after it with the lock released, so that the sends get it in
+ * between. The messages stay stored.
+ *
+ * A message whose line went out, or that cannot be exported now (@p end_cb
+ * with its error, e.g. -EBADMSG or a storage error), counts towards @p count;
+ * the caller goes on after the last one. Skipped silently, not counted: the
+ * message sent but not deleted, an empty message (deleted on the way, unless
+ * it is in flight) and a message gone since the listing (e.g. sent and
+ * deleted). The message in flight is exported (unlike
+ * hio_cloud_spool_read()).
+ *
+ * The page lists once; only when it skipped every message of a full batch,
+ * it lists again after the last one. Until the first message counts, every
+ * wait for a lock gets the whole @p lock_timeout and there is no time limit.
+ * After it, the page ends (with 0) once @p page_time passed since the end of
+ * the first listing, also while it waits for the spool lock; a message being
+ * written out is not cut short. Pages are serialized (the identifiers are in
+ * a static buffer): another one waits at most @p lock_timeout. Do not call it
+ * from @p cb or @p end_cb: the page lock is recursive, so the nested page
+ * would overwrite the identifiers of this one.
+ *
+ * @p cb runs as for hio_cloud_spool_read() (the spool lock and the mutex of
+ * the hio_spool library held); @p id is HIO_CLOUD_SPOOL_ID_NONE before each
+ * message and its identifier before the first piece of its line.
+ *
+ * @retval 0       The page is done: no message newer than @p after at the
+ *                 listing (nothing written out), @p count or the batch
+ *                 reached, the spool ended or @p page_time passed.
+ * @retval -EINVAL @p count is below 1, or @p id, @p cb or @p end_cb is NULL.
+ * @retval -EAGAIN The page lock, or the spool lock before the first message
+ *                 counted, was not acquired within @p lock_timeout.
+ * @retval <0      An error of the listing, an error of the device (see
+ *                 hio_cloud_spool_msg_err()), an error after part of a line
+ *                 went out (e.g. of @p cb; the line is incomplete) or of
+ *                 @p end_cb; the page stops at it. */
+int hio_cloud_spool_read_page(const hio_spool_id *after, int count, k_timeout_t lock_timeout,
+			      k_timeout_t page_time, hio_spool_id *id, hio_cloud_spool_line_cb cb,
+			      hio_cloud_spool_end_cb end_cb, void *user_data);
 
 #ifdef __cplusplus
 }

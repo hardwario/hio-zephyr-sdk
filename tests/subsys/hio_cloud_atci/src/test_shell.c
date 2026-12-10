@@ -14,6 +14,7 @@
 
 /* Standard includes */
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -251,4 +252,110 @@ ZTEST(hio_cloud_shell_spool, test_shell_dummy_refused)
 	g_stub.count = 4;
 	zassert_ok(run(NULL, "cloud spool count"));
 	zassert_not_null(strstr(m_output, "count: 4"), "output: %s", m_output);
+}
+
+/* ---- cloud spool export ---- */
+
+ZTEST(hio_cloud_shell_spool, test_shell_export)
+{
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(2, STUB_LINE_VECTOR, 0, false);
+
+	zassert_ok(run(&m_test_shell, "cloud spool export"));
+	zassert_not_null(strstr(m_output, "1 " STUB_LINE_VECTOR "\r\n2 " STUB_LINE_VECTOR "\r\n"),
+			 "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "command succeeded"), "output: %s", m_output);
+	zassert_equal(g_stub.page_calls, 1);
+	zassert_false(g_stub.after_set);
+	zassert_equal(g_stub.page_count, INT_MAX);
+	zassert_true(K_TIMEOUT_EQ(g_stub.timeout, K_SECONDS(30)), "lock timeout must be 30 s");
+	zassert_true(K_TIMEOUT_EQ(g_stub.page_time, K_SECONDS(5)), "page time must be 5 s");
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_export_count_id)
+{
+	zassert_ok(run(&m_test_shell, "cloud spool export 20 1763461760000"));
+	zassert_equal(g_stub.page_count, 20);
+	zassert_true(g_stub.after_set);
+	zassert_equal(g_stub.after, STUB_ID_VECTOR);
+
+	zassert_ok(run(&m_test_shell, "cloud spool export 3"));
+	zassert_equal(g_stub.page_count, 3);
+	zassert_false(g_stub.after_set);
+
+	zassert_ok(run(&m_test_shell, "cloud spool export 99999999999"));
+	zassert_equal(g_stub.page_count, INT_MAX);
+	zassert_equal(g_stub.page_calls, 3);
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_export_empty)
+{
+	zassert_ok(run(&m_test_shell, "cloud spool export"));
+	zassert_not_null(strstr(m_output, "no message"), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "command succeeded"), "output: %s", m_output);
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_export_marker)
+{
+	char expected[64];
+
+	stub_page_add(1, NULL, -EBADMSG, false);
+	stub_page_add(2, STUB_LINE_VECTOR, 0, false);
+
+	snprintf(expected, sizeof(expected), "message 1 not exported: %d", -EBADMSG);
+	zassert_ok(run(&m_test_shell, "cloud spool export"));
+	zassert_not_null(strstr(m_output, expected), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "2 " STUB_LINE_VECTOR "\r\n"), "output: %s", m_output);
+	zassert_is_null(strstr(m_output, "no message"), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "command succeeded"), "output: %s", m_output);
+}
+
+/* Messages, though without a line */
+ZTEST(hio_cloud_shell_spool, test_shell_export_only_markers)
+{
+	stub_page_add(1, NULL, -EBADMSG, false);
+	stub_page_add(2, NULL, -EIO, false);
+
+	zassert_ok(run(&m_test_shell, "cloud spool export"));
+	zassert_not_null(strstr(m_output, "message 2 not exported"), "output: %s", m_output);
+	zassert_is_null(strstr(m_output, "no message"), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "command succeeded"), "output: %s", m_output);
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_export_fatal)
+{
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(2, STUB_LINE_VECTOR STUB_LINE_VECTOR, -ENODEV, true);
+	g_stub.page[1].pieces = 1;
+
+	zassert_equal(run(&m_test_shell, "cloud spool export"), -ENODEV);
+	/* The line cut short ends with a newline */
+	zassert_not_null(strstr(m_output, "2 " STUB_LINE_VECTOR "\r\n"), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "export failed: -19"), "output: %s", m_output);
+	zassert_is_null(strstr(m_output, "command succeeded"), "output: %s", m_output);
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_export_invalid)
+{
+	static const char *const cmds[] = {
+		"cloud spool export 0",   "cloud spool export -1",   "cloud spool export x",
+		"cloud spool export 2x",  "cloud spool export 2 abc", "cloud spool export 2 1 3",
+		"cloud spool export \"\"",
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(cmds); i++) {
+		zassert_not_ok(run(&m_test_shell, cmds[i]), "%s", cmds[i]);
+	}
+
+	zassert_equal(g_stub.page_calls, 0);
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_export_refused_on_dummy)
+{
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+
+	zassert_equal(run(NULL, "cloud spool export"), -ENOTSUP);
+	zassert_not_null(strstr(m_output, "AT$SPOOL"), "output: %s", m_output);
+	zassert_equal(run(NULL, "cloud spool export 2 5"), -ENOTSUP);
+	zassert_equal(g_stub.page_calls, 0);
 }

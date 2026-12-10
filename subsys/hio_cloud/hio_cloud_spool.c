@@ -408,8 +408,14 @@ static int export_line(struct export_ctx *x)
 	uint32_t sn;
 	int ret;
 
+	x->empty = false;
+
 	ret = hio_spool_get_stored_at(x->id, &stored_at);
-	if (ret) {
+	if (ret == -ENOENT) {
+		/* Deleted meanwhile, e.g. by the drain alongside a page */
+		LOG_DBG("Message %llu gone", (unsigned long long)x->id);
+		return ret;
+	} else if (ret) {
 		LOG_ERR("Call `hio_spool_get_stored_at` of message %llu failed: %d",
 			(unsigned long long)x->id, ret);
 		return ret;
@@ -431,6 +437,25 @@ static int export_line(struct export_ctx *x)
 	}
 
 	return hio_cloud_spool_render(sn, token, stored_at, export_src, x, export_line_cb, x);
+}
+
+/* Deletes the empty message @p id, which can be neither sent nor exported
+ * (see the drain); the spool lock must be held. Returns the error of the
+ * delete, 0 also when it is gone already. */
+static int delete_empty_locked(hio_spool_id id)
+{
+	int ret;
+
+	LOG_WRN("Deleting empty message %llu", (unsigned long long)id);
+
+	ret = hio_spool_delete(id);
+	if (ret && ret != -ENOENT) {
+		LOG_ERR("Call `hio_spool_delete` of message %llu failed: %d",
+			(unsigned long long)id, ret);
+		return ret;
+	}
+
+	return 0;
 }
 
 /* Writes out the line of the oldest message newer than @p after (NULL: the
@@ -476,22 +501,13 @@ static int export_locked(const hio_spool_id *after, bool pop, hio_spool_id *id,
 			continue;
 		}
 
-		x.empty = false;
 		ret = export_line(&x);
 
-		/* An empty message can be neither sent nor exported, see the drain */
 		if (x.empty) {
-			LOG_WRN("Deleting empty message %llu", (unsigned long long)x.id);
-
-			ret = hio_spool_delete(x.id);
-			if (ret && ret != -ENOENT) {
-				LOG_ERR("Call `hio_spool_delete` of message %llu failed: %d",
-					(unsigned long long)x.id, ret);
-
-				if (pop) {
-					*id = x.id;
-					return ret;
-				}
+			ret = delete_empty_locked(x.id);
+			if (ret && pop) {
+				*id = x.id;
+				return ret;
 			}
 
 			continue;
@@ -562,6 +578,154 @@ int hio_cloud_spool_pop(hio_spool_id *id, hio_cloud_spool_line_cb cb, void *user
 	ret = export_locked(NULL, true, id, cb, user_data);
 
 	hio_cloud_spool_unlock();
+
+	return ret;
+}
+
+/* The identifiers of a page, under m_page_lock */
+static K_MUTEX_DEFINE(m_page_lock);
+static hio_spool_id m_page_ids[HIO_CLOUD_SPOOL_PAGE_BATCH];
+
+/* Writes out the line of the message x->id of a page; the spool lock must be
+ * held and *x->id_out be HIO_CLOUD_SPOOL_ID_NONE (it tells whether part of
+ * the line went out). Returns 1 for a message skipped silently (sent, empty,
+ * gone since the listing), 0 for its whole line, or the error. */
+static int page_msg_locked(struct export_ctx *x)
+{
+	hio_spool_id other;
+	int ret;
+
+	/* It reached the cloud */
+	if (hio_cloud_spool_get_sent(&other) && other == x->id) {
+		return 1;
+	}
+
+	/* Also the message in flight */
+	ret = export_line(x);
+
+	/* LittleFS reports corrupt metadata also when one read of the flash went
+	 * wrong, see the drain */
+	if (ret == -EFAULT && *x->id_out == HIO_CLOUD_SPOOL_ID_NONE) {
+		LOG_WRN("Export of message %llu failed: %d, retrying", (unsigned long long)x->id,
+			ret);
+		ret = export_line(x);
+	}
+
+	if (x->empty) {
+		/* Never the message in flight, which its send deletes */
+		if (!hio_cloud_spool_get_inflight(&other) || other != x->id) {
+			delete_empty_locked(x->id);
+		}
+
+		return 1;
+	}
+
+	/* Gone since the listing (e.g. sent and deleted) */
+	if (ret == -ENOENT && *x->id_out == HIO_CLOUD_SPOOL_ID_NONE) {
+		return 1;
+	}
+
+	return ret;
+}
+
+/* The page of hio_cloud_spool_read_page(); m_page_lock must be held */
+static int read_page(const hio_spool_id *after, int count, k_timeout_t lock_timeout,
+		     k_timeout_t page_time, struct export_ctx *x, hio_cloud_spool_end_cb end_cb)
+{
+	size_t max = MIN((size_t)count, ARRAY_SIZE(m_page_ids));
+	const hio_spool_id *bound = after;
+	/* No limit until the first listing */
+	k_timepoint_t end = sys_timepoint_calc(K_FOREVER);
+	bool listed = false;
+	int done = 0;
+	size_t n;
+	int ret;
+
+	for (;;) {
+		/* Without the spool lock: the sends wait only for the mutex of
+		 * the library */
+		ret = hio_spool_list_after(bound, m_page_ids, max, &n);
+		if (ret == -ENOENT) {
+			return 0;
+		} else if (ret) {
+			LOG_ERR("Call `hio_spool_list_after` failed: %d", ret);
+			return ret;
+		}
+
+		/* From the end of the first listing, which can take long deep in
+		 * the spool */
+		if (!listed) {
+			end = sys_timepoint_calc(page_time);
+			listed = true;
+		}
+
+		for (size_t i = 0; i < n; i++) {
+			if (done && sys_timepoint_expired(end)) {
+				return 0;
+			}
+
+			/* Until the first message counts, each wait gets the
+			 * whole timeout */
+			ret = hio_cloud_spool_lock(done ? sys_timepoint_timeout(end) : lock_timeout);
+			if (ret) {
+				return done ? 0 : ret;
+			}
+
+			*x->id_out = HIO_CLOUD_SPOOL_ID_NONE;
+			x->id = m_page_ids[i];
+			ret = page_msg_locked(x);
+
+			hio_cloud_spool_unlock();
+
+			if (ret == 1) {
+				continue;
+			}
+
+			/* An error of the device, or one after part of the line
+			 * went out, ends the page */
+			if (ret && (*x->id_out != HIO_CLOUD_SPOOL_ID_NONE ||
+				    !hio_cloud_spool_msg_err(ret))) {
+				return ret;
+			}
+
+			done++;
+
+			ret = end_cb(x->id, ret, x->user_data);
+			if (ret < 0) {
+				return ret;
+			}
+		}
+
+		/* One batch a page; a short one reached the end of the spool */
+		if (done || n < max) {
+			return 0;
+		}
+
+		/* A full batch (n == max) skipped silently: list on after its
+		 * last identifier, which the listing may overwrite (see
+		 * hio_spool_list_after()) */
+		bound = &m_page_ids[n - 1];
+	}
+}
+
+int hio_cloud_spool_read_page(const hio_spool_id *after, int count, k_timeout_t lock_timeout,
+			      k_timeout_t page_time, hio_spool_id *id, hio_cloud_spool_line_cb cb,
+			      hio_cloud_spool_end_cb end_cb, void *user_data)
+{
+	struct export_ctx x = {.cb = cb, .user_data = user_data, .id_out = id};
+	int ret;
+
+	if (count < 1 || !id || !cb || !end_cb) {
+		return -EINVAL;
+	}
+
+	if (k_mutex_lock(&m_page_lock, lock_timeout)) {
+		return -EAGAIN;
+	}
+
+	ret = read_page(after, count, lock_timeout, page_time, &x, end_cb);
+
+	k_mutex_unlock(&m_page_lock);
 
 	return ret;
 }

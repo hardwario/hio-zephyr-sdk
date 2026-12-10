@@ -96,11 +96,12 @@ build fails unless `CONFIG_HIO_ATCI_STACK_SIZE` (with `HIO_CLOUD_ATCI`) and
 | `AT$SPOOL?` | `$SPOOL: <count>,<size>` | Number of stored messages and `spool size`. |
 | `AT$SPOOL="read"` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message (but the one being sent); the message stays stored. |
 | `AT$SPOOL="read",<id>` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message newer than `<id>`. |
+| `AT$SPOOL="export"[,<count>[,<id>]]` | `$SPOOL: <id>,"<hex>"` for each message | Page of lines of the oldest messages (newer than `<id>`), see below; the messages stay stored. |
 | `AT$SPOOL="pop"` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message, deleted once written out. |
 | `AT$SPOOL="delete",<id>` | | Deletes the message. |
 | `AT$SPOOL="clear"` | | Deletes all messages but the one being sent. |
 | `AT$SPOOL="fake"[,<count>]` | | Stores `<count>` test messages (1 to 100, default 1); a drain sends them like any other. |
-| `AT$SPOOL=?` | `$SPOOL: ("read","pop","delete","clear","fake")` | |
+| `AT$SPOOL=?` | `$SPOOL: ("read","export","pop","delete","clear","fake")` | |
 
 `<id>` is decimal. With the spool empty, or nothing newer than `<id>`, the
 response is only `OK`. Only a line followed by `OK` is whole. An error is
@@ -121,10 +122,48 @@ can be skipped (`"read",<id>`); an error of the device does not:
 A line cut short by an error is closed with `"` before the `ERROR`. The
 commands wait at most 30 s for the spool lock (`ERROR: "-11"` after it).
 
+`AT$SPOOL="export"` writes out a page: the lines of the oldest messages newer
+than `<id>` (without it from the oldest one), oldest first, at most `<count>`
+of them (1 or more, without it no limit) and at most 64. Go on with the
+`<id>` of the last `$SPOOL:` line of the page; a page of only `OK` is the end
+of the spool. The page lists the messages in one walk of the storage, then
+writes them out one by one, and the sends get the spool lock in between.
+
+- The page ends 5 s after the end of its walk (the line being written out is
+  finished). Its first message waits up to 30 s for the spool lock
+  (`ERROR: "-11"`), so a page is never empty for lack of time.
+- A message that cannot be exported now gets `$SPOOL: <id>,""` as above and
+  the page goes on; it counts toward `<count>`, and its `<id>` is a place to
+  go on from. An error of the device ends the page with `ERROR` without it.
+- Left out without a line: a message deleted since the walk (sent by the
+  cloud, `"delete"`, `"clear"`), an empty one (deleted on the way) and the
+  one sent but not yet deleted. The message the cloud is sending at that
+  moment is exported (`"read"` skips it).
+- On `ERROR` the last `$SPOOL:` line with hex right before it may be cut
+  short: drop it and go on after the `<id>` before it. The other lines are
+  whole.
+- Send no other command before the `OK` or `ERROR` of a page. Wait for it
+  `35 s + 20 ms × (D + min(<count>, 64))` plus one line (the longest one
+  takes about 3 s at 115200 Bd), where D is the number of messages stored up
+  to `<id>`, or a fixed 90 s; a `cloud spool export` running at the same
+  time adds up to 30 s. This is the typical bound, not a strict one: in rare
+  cases each message left out before the first line waits up to 30 s more
+  for the spool lock, and a batch left out entirely repeats the walk.
+- The walk takes about 20 ms per stored message up to `<id>` (wimber,
+  measured up to 100 messages) and holds the mutex of the spool library. A
+  message the cloud stores meanwhile waits for it, so a write-ahead send may
+  lack the time for its transfer and stay stored. A deep spool is therefore
+  best exported with the deletes in between (below), so that each page
+  starts near the oldest message.
+- `<id>` is valid within one session only: after a restart of the device or
+  of the application start without it (with an empty spool and the clock
+  set back, identifiers can repeat).
+
 | Shell command | Output | |
 |---|---|---|
 | `cloud spool count` | `count: <count>`, `size: <size>` | As `AT$SPOOL?`. |
 | `cloud spool read [<id>]` | `<id> <hex>` | As `AT$SPOOL="read"[,<id>]`. |
+| `cloud spool export [<count> [<id>]]` | `<id> <hex>` for each message | As `AT$SPOOL="export"[,<count>[,<id>]]`; a message that cannot be exported now gets a warning. |
 | `cloud spool pop` | `<id> <hex>` | As `AT$SPOOL="pop"`. |
 | `cloud spool delete <id>` | | As `AT$SPOOL="delete",<id>`. |
 | `cloud spool clear` | | As `AT$SPOOL="clear"`. |
@@ -147,13 +186,18 @@ cloud takes a line with `POST /v2/spaces/{space_id}/messages`,
 `{"type":"up.data.spool","raw":"<hex>"}` (HARDWARIO Cloud core,
 `docs/plans/uplink-import-p3.md` §13).
 
-Integrator procedure: read a line (`AT$SPOOL="read"`), delete its message
-(`AT$SPOOL="delete",<id>`) and upload the line **only when the delete
-returned `OK`**; then read the next one (`AT$SPOOL="read",<id>`, or
-`"read"` again). The delete fails with `-EBUSY` for the message the cloud is
-sending at that moment and with `-ENOENT` for one the cloud has already, and
-the line of neither must be uploaded. `pop` reads and deletes in one step: a
-line lost after it is lost for good.
+Integrator procedure: a line is uploaded without a duplicate **only after
+the delete of its message (`AT$SPOOL="delete",<id>`) returned `OK`**. Any
+line uploaded without it may be a duplicate: the device can still send the
+message itself. Read a page (`AT$SPOOL="export",<count>`), delete each of
+its messages, upload the lines whose delete returned `OK`, then read the
+next page from the last `<id>` (`"export",<count>,<id>`); `"read"` and
+`"read",<id>` do the same one message at a time. The delete fails with
+`-ENOENT` for a message the cloud has already: drop its line. It fails with
+`-EBUSY` for the message the cloud is sending at that moment: keep its line
+and repeat the delete later (`OK`: the send failed, upload the line;
+`-ENOENT`: drop it). `pop` reads and deletes in one step: a line lost after
+it is lost for good.
 
 A message can still reach the cloud twice (accepted):
 

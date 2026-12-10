@@ -37,6 +37,7 @@ enum fake_spool_fn {
 	FAKE_SPOOL_SAVE,
 	FAKE_SPOOL_PEEK,
 	FAKE_SPOOL_READ_AFTER,
+	FAKE_SPOOL_LIST_AFTER,
 	FAKE_SPOOL_LOAD,
 	FAKE_SPOOL_LOAD_CB,
 	FAKE_SPOOL_POP,
@@ -59,17 +60,24 @@ struct fake_spool {
 	/* Called at the end of each save, in the saving thread and outside the
 	 * mutex of the fake (e.g. to sleep while the caller holds its locks) */
 	void (*save_hook)(void);
-	/* Called at the start of each load and delete with its identifier, in the
+	/* Called at the start of each load, load_cb and delete with its
+	 * identifier, and of each list_after with its bound (0 for none), in the
 	 * calling thread and outside the mutex of the fake (it may sleep); a
 	 * nonzero return fails the call with it, changing nothing */
 	int (*id_hook)(enum fake_spool_fn fn, hio_spool_id id);
+	/* The load_cb call (1-based, as counted in calls[]) that fails with
+	 * late_err after its first chunk went to the callback, 0 for none */
+	int late_load;
+	int late_err;
 
 	/* Recorded: calls of each function, also the failed ones */
 	int calls[FAKE_SPOOL_FN_COUNT];
 	/* Order of the calls, one letter each (hio_spool_get_size() is not logged):
-	 * S save, P peek, R read_after, L load, B load_cb, O pop, D delete, N count,
-	 * C clear, K clear_keep, T get_stored_at, I preload */
+	 * S save, P peek, R read_after, A list_after, L load, B load_cb, O pop,
+	 * D delete, N count, C clear, K clear_keep, T get_stored_at, I preload */
 	char log[FAKE_SPOOL_LOG_MAX + 1];
+	/* `max` of the last list_after */
+	size_t list_max;
 };
 
 extern struct fake_spool g_fake_spool;

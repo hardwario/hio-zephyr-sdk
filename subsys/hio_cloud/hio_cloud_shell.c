@@ -22,9 +22,11 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/shell/shell_dummy.h>
+#include <zephyr/sys/util.h>
 
 /* Standard includes */
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -240,10 +242,22 @@ static bool spool_refused(const struct shell *shell)
 	return false;
 }
 
+/* Whether @p s is a decimal count from @p min to @p max, into @p count */
+static bool parse_count(const char *s, long min, long max, long *count)
+{
+	char *end;
+
+	*count = strtol(s, &end, 10);
+
+	return !*end && *count >= min && *count <= max;
+}
+
 struct spool_line {
 	const struct shell *shell;
 	const hio_spool_id *id;
 	bool open;
+	/* Messages of a page, with a line or a warning */
+	int done;
 };
 
 /* <id> <hex>; the identifier goes with the first piece (the export sets it
@@ -297,6 +311,53 @@ static int spool_export(const struct shell *shell, const hio_spool_id *after, bo
 	return 0;
 }
 
+/* Ends the line of a page, or warns about a message that cannot be exported
+ * now */
+static int spool_page_end_cb(hio_spool_id id, int err, void *user_data)
+{
+	struct spool_line *line = user_data;
+
+	line->done++;
+
+	if (!err) {
+		line->open = false;
+		shell_fprintf(line->shell, SHELL_NORMAL, "\n");
+	} else {
+		shell_warn(line->shell, "message %llu not exported: %d", (unsigned long long)id,
+			   err);
+	}
+
+	return 0;
+}
+
+static int spool_page(const struct shell *shell, const hio_spool_id *after, int count)
+{
+	hio_spool_id id = HIO_CLOUD_SPOOL_ID_NONE;
+	struct spool_line line = {.shell = shell, .id = &id};
+	int ret;
+
+	ret = hio_cloud_spool_read_page(after, count, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT,
+					HIO_CLOUD_SPOOL_EXPORT_PAGE_TIME, &id, spool_line_cb,
+					spool_page_end_cb, &line);
+
+	if (line.open) {
+		shell_fprintf(shell, SHELL_NORMAL, "\n");
+	}
+
+	if (ret) {
+		shell_error(shell, "export failed: %d", ret);
+		return ret;
+	}
+
+	if (!line.done) {
+		shell_print(shell, "no message");
+	}
+
+	shell_print(shell, "command succeeded");
+
+	return 0;
+}
+
 static int cmd_spool_count(const struct shell *shell, size_t argc, char **argv)
 {
 	int count;
@@ -330,6 +391,28 @@ static int cmd_spool_read(const struct shell *shell, size_t argc, char **argv)
 	}
 
 	return spool_export(shell, argc > 1 ? &after : NULL, false);
+}
+
+static int cmd_spool_export(const struct shell *shell, size_t argc, char **argv)
+{
+	hio_spool_id after;
+	long count = INT_MAX;
+
+	if (spool_refused(shell)) {
+		return -ENOTSUP;
+	}
+
+	if (argc > 1 && !parse_count(argv[1], 1, LONG_MAX, &count)) {
+		shell_error(shell, "invalid count: %s (at least 1)", argv[1]);
+		return -EINVAL;
+	}
+
+	if (argc > 2 && !hio_cloud_spool_parse_id(argv[2], &after)) {
+		shell_error(shell, "invalid id: %s", argv[2]);
+		return -EINVAL;
+	}
+
+	return spool_page(shell, argc > 2 ? &after : NULL, (int)MIN(count, INT_MAX));
 }
 
 static int cmd_spool_pop(const struct shell *shell, size_t argc, char **argv)
@@ -394,15 +477,9 @@ static int cmd_spool_fake(const struct shell *shell, size_t argc, char **argv)
 		return -ENOTSUP;
 	}
 
-	if (argc > 1) {
-		char *end;
-
-		count = strtol(argv[1], &end, 10);
-		if (*end || count < 1 || count > HIO_CLOUD_SPOOL_FAKE_MAX) {
-			shell_error(shell, "invalid count: %s (1 to %d)", argv[1],
-				    HIO_CLOUD_SPOOL_FAKE_MAX);
-			return -EINVAL;
-		}
+	if (argc > 1 && !parse_count(argv[1], 1, HIO_CLOUD_SPOOL_FAKE_MAX, &count)) {
+		shell_error(shell, "invalid count: %s (1 to %d)", argv[1], HIO_CLOUD_SPOOL_FAKE_MAX);
+		return -EINVAL;
 	}
 
 	ret = hio_cloud_spool_fake(count, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
@@ -469,12 +546,19 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 		      "than <id>, as <id> <hex>. (format: [<id>]).",
 		      cmd_spool_read, 1, 1),
 
+	SHELL_CMD_ARG(export, NULL,
+		      "Write out the lines of up to <count> (at most "
+		      STRINGIFY(HIO_CLOUD_SPOOL_PAGE_BATCH) ") oldest messages, or of the oldest "
+		      "ones newer than <id>, as <id> <hex>; go on after the last <id>. "
+		      "(format: [<count> [<id>]]).",
+		      cmd_spool_export, 1, 2),
+
 	SHELL_CMD_ARG(pop, NULL, "Write out the line of the oldest message and delete it.",
 		      cmd_spool_pop, 1, 0),
 
 	SHELL_CMD_ARG(delete, NULL,
-		      "Delete a message; upload its line only once this succeeded. "
-		      "(format: <id>).",
+		      "Delete a message; a line uploaded only after this succeeded is no "
+		      "duplicate. (format: <id>).",
 		      cmd_spool_delete, 2, 0),
 
 	SHELL_CMD_ARG(clear, NULL, "Delete all messages but the one being sent.", cmd_spool_clear,
@@ -512,7 +596,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(firmware, &sub_cloud_firmware, "Firmware commands.", print_help, 1, 0),
 
 	SHELL_COND_CMD_ARG(CONFIG_HIO_CLOUD_SPOOL, spool, SUB_CLOUD_SPOOL,
-			   "Spool commands (delete a message before uploading its line).",
+			   "Spool commands (upload a line without a duplicate only after the "
+			   "delete of its message succeeded).",
 			   print_help, 1, 0),
 
 	SHELL_SUBCMD_SET_END

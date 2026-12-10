@@ -119,6 +119,8 @@ if(TEST_SPOOL)
 	${HIO_SPOOL_DIR}/hio_spool_littlefs.c
 	src/test_spool_lfs.c
     )
+    # Counts the listings of the pages, see src/test_spool_lfs.c
+    target_link_options(app PUBLIC -Wl,--wrap=hio_spool_list_after)
   else()
     target_sources(app PRIVATE
 	src/fake_spool.c
