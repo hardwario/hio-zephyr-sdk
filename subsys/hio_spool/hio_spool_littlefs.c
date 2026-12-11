@@ -510,7 +510,7 @@ static __noinline int file_size(hio_spool_id id, struct fs_file_t *file, size_t 
 }
 
 /* LittleFS frees the file also when the close fails */
-static void close_file(struct fs_file_t *file)
+static __noinline void close_file(struct fs_file_t *file)
 {
 	int ret = fs_close(file);
 	if (ret) {

@@ -247,8 +247,13 @@ int hio_spool_open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_dat
 /**
  * @brief Read the open message @p msg from its start, as hio_spool_load_cb().
  *
+ * Call it from the callback of hio_spool_open_msg() itself: another thread
+ * waits for the end of the callback (which must not wait for it) and then
+ * gets -EINVAL.
+ *
  * @retval 0        on success.
- * @retval -EINVAL  @p msg or @p cb is NULL.
+ * @retval -EINVAL  @p cb is NULL, or @p msg is not the message open in a
+ *                  running callback (an __ASSERT() unless it is NULL).
  * @retval -ENODATA the message is empty (@p cb not called).
  * @retval <0       the error of @p cb or other error.
  */

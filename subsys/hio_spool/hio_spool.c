@@ -574,9 +574,10 @@ struct hio_spool_msg {
 	int err;
 };
 
-/* A callback of hio_spool_open_msg() runs, under m_lock: the backend holds
- * one message open at a time */
-static bool m_msg_open;
+/* The message of the callback of hio_spool_open_msg() that runs, under
+ * m_lock (NULL when none does): the backend holds one message open at a
+ * time */
+static struct hio_spool_msg *m_msg;
 
 static int open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data)
 {
@@ -585,7 +586,7 @@ static int open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data)
 	int ret;
 
 	/* Called from the callback of another one (the mutex is recursive) */
-	if (m_msg_open) {
+	if (m_msg) {
 		__ASSERT(false, "hio_spool_open_msg() from its callback");
 		return -EBUSY;
 	}
@@ -596,9 +597,9 @@ static int open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data)
 		return ret;
 	}
 
-	m_msg_open = true;
+	m_msg = &msg;
 	ret = cb(&msg, stored_at, user_data);
-	m_msg_open = false;
+	m_msg = NULL;
 
 	hio_spool_backend_close();
 
@@ -633,11 +634,23 @@ int hio_spool_msg_read(struct hio_spool_msg *msg, hio_spool_chunk_cb cb, void *u
 		return -EINVAL;
 	}
 
-	/* The callback of hio_spool_open_msg() holds m_lock */
-	ret = hio_spool_backend_read_cb(chunk_cb, &ctx);
-	if (read_failed(ret, &ctx)) {
-		msg->err = ret;
+	/* Recursive in the callback of hio_spool_open_msg(); another thread
+	 * waits for its end */
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	/* Not the message open in the callback that runs, e.g. one kept from
+	 * a callback that returned */
+	if (msg != m_msg) {
+		__ASSERT(false, "hio_spool_msg_read() outside the callback of its open");
+		ret = -EINVAL;
+	} else {
+		ret = hio_spool_backend_read_cb(chunk_cb, &ctx);
+		if (read_failed(ret, &ctx)) {
+			msg->err = ret;
+		}
 	}
+
+	k_mutex_unlock(&m_lock);
 
 	return ret;
 }
