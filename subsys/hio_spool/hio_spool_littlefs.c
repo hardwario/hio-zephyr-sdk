@@ -49,7 +49,7 @@ BUILD_ASSERT(CONFIG_HIO_SPOOL_DEFAULT_SIZE == 0 ||
 	     "(CONFIG_SPI_NOR_FLASH_LAYOUT_PAGE_SIZE)");
 #endif
 
-/* Chunk of hio_spool_backend_load_cb() on the stack */
+/* Chunk of hio_spool_backend_load_cb() and _read_cb() on the stack */
 #define LOAD_CB_CHUNK_SIZE 128
 
 /* "YYYY-MM-DDTHH-MM-SS-mmmZ" with the terminating NUL */
@@ -433,7 +433,7 @@ int hio_spool_backend_save(const void *buf, size_t len, int64_t ts, const hio_sp
 	return 0;
 }
 
-static __noinline int get_file_size(const char *path, size_t *size)
+static __noinline int stat_file(const char *path)
 {
 	int ret;
 	struct fs_dirent entry;
@@ -444,55 +444,107 @@ static __noinline int get_file_size(const char *path, size_t *size)
 		return ret;
 	}
 
-	*size = entry.size;
-
 	return 0;
 }
 
-int hio_spool_backend_load(hio_spool_id id, struct hio_buf *buf)
+/* Opens the message file of @p id for reading; -ENOENT without a log of its
+ * own (fs_open() logs it). The path is only in this frame. */
+static __noinline int open_file(hio_spool_id id, struct fs_file_t *file)
 {
 	int ret;
-	struct fs_file_t file;
-
 	char filepath[FILEPATH_SIZE];
+
 	ret = make_filepath(id, filepath, sizeof(filepath));
 	if (ret) {
 		return ret;
 	}
 
+	/* Also when it was used before: a failed fs_close() leaves it in use,
+	 * and fs_open() refuses a handle in use */
+	fs_file_t_init(file);
+
+	ret = fs_open(file, filepath, FS_O_READ);
+	if (ret < 0) {
+		if (ret != -ENOENT) {
+			LOG_ERR("Call `fs_open` failed: %d", ret);
+		}
+
+		return ret;
+	}
+
+	return 0;
+}
+
+/* Size of the open @p file of message @p id, left at its start; reads no
+ * flash. An empty file (power loss between create and close) holds no
+ * frame. */
+static __noinline int file_size(hio_spool_id id, struct fs_file_t *file, size_t *size)
+{
+	int ret;
+
+	ret = fs_seek(file, 0, FS_SEEK_END);
+	if (ret) {
+		LOG_ERR("Call `fs_seek` failed: %d", ret);
+		return ret;
+	}
+
+	off_t end = fs_tell(file);
+	if (end < 0) {
+		LOG_ERR("Call `fs_tell` failed: %d", (int)end);
+		return end;
+	}
+
+	ret = fs_seek(file, 0, FS_SEEK_SET);
+	if (ret) {
+		LOG_ERR("Call `fs_seek` failed: %d", ret);
+		return ret;
+	}
+
+	if (!end) {
+		LOG_ERR("Empty message %llu", (unsigned long long)id);
+	}
+
+	*size = end;
+
+	return 0;
+}
+
+/* LittleFS frees the file also when the close fails */
+static void close_file(struct fs_file_t *file)
+{
+	int ret = fs_close(file);
+	if (ret) {
+		LOG_ERR("Call `fs_close` failed: %d", ret);
+	}
+}
+
+/* Appends the open @p file of message @p id to @p buf; out of line, so that
+ * its frame is not under the open */
+static __noinline int load_file(hio_spool_id id, struct fs_file_t *file, struct hio_buf *buf)
+{
+	int ret;
 	size_t size;
-	ret = get_file_size(filepath, &size);
+
+	ret = file_size(id, file, &size);
 	if (ret) {
 		return ret;
 	}
 
-	/* An empty file (power loss between create and close) holds no frame, a
-	 * file bigger than the buffer would be sent truncated */
 	if (!size) {
-		LOG_ERR("Empty file %s", filepath);
 		return -ENODATA;
 	}
 
+	/* It would be sent truncated */
 	if (size > hio_buf_get_free(buf)) {
-		LOG_ERR("File %s does not fit the buffer (%u > %u bytes)", filepath,
-			(unsigned int)size, (unsigned int)hio_buf_get_free(buf));
+		LOG_ERR("Message %llu does not fit the buffer (%u > %u bytes)",
+			(unsigned long long)id, (unsigned int)size,
+			(unsigned int)hio_buf_get_free(buf));
 		return -EFBIG;
-	}
-
-	fs_file_t_init(&file);
-
-	ret = fs_open(&file, filepath, FS_O_READ);
-	if (ret < 0) {
-		LOG_ERR("Call `fs_open` failed: %d", ret);
-		return ret;
 	}
 
 	size_t used = hio_buf_get_used(buf);
 
-	ssize_t len = fs_read(&file, hio_buf_get_mem(buf) + used, size);
-
-	fs_close(&file);
-
+	ssize_t len = fs_read(file, hio_buf_get_mem(buf) + used, size);
 	if (len < 0) {
 		LOG_ERR("Call `fs_read` failed: %d", (int)len);
 		return len;
@@ -507,31 +559,79 @@ int hio_spool_backend_load(hio_spool_id id, struct hio_buf *buf)
 		return ret;
 	}
 
-	LOG_INF("Loaded %u bytes from %s", (unsigned int)len, filepath);
+	LOG_INF("Loaded %u bytes of message %llu", (unsigned int)len, (unsigned long long)id);
 
 	return 0;
 }
 
-static __noinline int read_chunks(struct fs_file_t *file, hio_spool_chunk_cb cb, void *user_data)
+int hio_spool_backend_load(hio_spool_id id, struct hio_buf *buf)
+{
+	int ret;
+	struct fs_file_t file;
+
+	ret = open_file(id, &file);
+	if (ret) {
+		return ret;
+	}
+
+	ret = load_file(id, &file, buf);
+
+	close_file(&file);
+
+	return ret;
+}
+
+/* Reads the @p size bytes of the open @p file from its position in chunks */
+static __noinline int read_chunks(struct fs_file_t *file, size_t size, hio_spool_chunk_cb cb,
+				  void *user_data)
 {
 	uint8_t chunk[LOAD_CB_CHUNK_SIZE];
 
-	for (;;) {
-		ssize_t len = fs_read(file, chunk, sizeof(chunk));
-		if (len < 0) {
+	while (size) {
+		ssize_t len = fs_read(file, chunk, MIN(size, sizeof(chunk)));
+		if (len <= 0) {
+			/* 0: the file ended early */
 			LOG_ERR("Call `fs_read` failed: %d", (int)len);
-			return len;
-		}
-
-		if (!len) {
-			return 0;
+			return len ? len : -EIO;
 		}
 
 		int ret = cb(chunk, len, user_data);
 		if (ret < 0) {
 			return ret;
 		}
+
+		size -= len;
 	}
+
+	return 0;
+}
+
+/* Reads the open @p file of message @p id in chunks; out of line, as
+ * load_file() */
+static __noinline int load_file_cb(hio_spool_id id, struct fs_file_t *file,
+				   hio_spool_chunk_cb cb, void *user_data)
+{
+	int ret;
+	size_t size;
+
+	ret = file_size(id, file, &size);
+	if (ret) {
+		return ret;
+	}
+
+	if (!size) {
+		return -ENODATA;
+	}
+
+	ret = read_chunks(file, size, cb, user_data);
+	if (ret) {
+		return ret;
+	}
+
+	LOG_INF("Loaded %u bytes of message %llu in chunks", (unsigned int)size,
+		(unsigned long long)id);
+
+	return 0;
 }
 
 int hio_spool_backend_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
@@ -539,42 +639,68 @@ int hio_spool_backend_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user
 	int ret;
 	struct fs_file_t file;
 
-	char filepath[FILEPATH_SIZE];
-	ret = make_filepath(id, filepath, sizeof(filepath));
+	ret = open_file(id, &file);
 	if (ret) {
 		return ret;
 	}
 
-	size_t size;
-	ret = get_file_size(filepath, &size);
+	ret = load_file_cb(id, &file, cb, user_data);
+
+	close_file(&file);
+
+	return ret;
+}
+
+/* The open message of hio_spool_backend_open() (see hio_spool_backend.h);
+ * static, so that its reads have neither its handle nor its path on the
+ * stack */
+static struct fs_file_t m_file;
+static size_t m_size;
+
+int hio_spool_backend_open(hio_spool_id id, int64_t *stored_at)
+{
+	int ret;
+
+	ret = open_file(id, &m_file);
 	if (ret) {
 		return ret;
 	}
 
-	if (!size) {
-		LOG_ERR("Empty file %s", filepath);
+	ret = file_size(id, &m_file, &m_size);
+	if (ret) {
+		close_file(&m_file);
+		return ret;
+	}
+
+	/* The identifier is the time of the save in ms */
+	*stored_at = id / 1000;
+
+	return 0;
+}
+
+int hio_spool_backend_read_cb(hio_spool_chunk_cb cb, void *user_data)
+{
+	int ret;
+
+	/* By its size: a read that found no data would not tell an empty
+	 * message from one not read from its start */
+	if (!m_size) {
 		return -ENODATA;
 	}
 
-	fs_file_t_init(&file);
-
-	ret = fs_open(&file, filepath, FS_O_READ);
-	if (ret < 0) {
-		LOG_ERR("Call `fs_open` failed: %d", ret);
-		return ret;
-	}
-
-	ret = read_chunks(&file, cb, user_data);
-
-	fs_close(&file);
-
+	/* From the start, also after an earlier read */
+	ret = fs_seek(&m_file, 0, FS_SEEK_SET);
 	if (ret) {
+		LOG_ERR("Call `fs_seek` failed: %d", ret);
 		return ret;
 	}
 
-	LOG_INF("Loaded %u bytes from %s in chunks", (unsigned int)size, filepath);
+	return read_chunks(&m_file, m_size, cb, user_data);
+}
 
-	return 0;
+void hio_spool_backend_close(void)
+{
+	close_file(&m_file);
 }
 
 int hio_spool_backend_stored_at(hio_spool_id id, int64_t *stored_at)
@@ -587,8 +713,7 @@ int hio_spool_backend_stored_at(hio_spool_id id, int64_t *stored_at)
 		return ret;
 	}
 
-	size_t size;
-	ret = get_file_size(filepath, &size);
+	ret = stat_file(filepath);
 	if (ret) {
 		return ret;
 	}

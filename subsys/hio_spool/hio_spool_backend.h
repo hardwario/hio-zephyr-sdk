@@ -51,6 +51,14 @@ int hio_spool_backend_save(const void *buf, size_t len, int64_t ts, const hio_sp
 int hio_spool_backend_load(hio_spool_id id, struct hio_buf *buf);
 int hio_spool_backend_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data);
 int hio_spool_backend_stored_at(hio_spool_id id, int64_t *stored_at);
+
+/* The message open between hio_spool_backend_open() and _close(), one at a
+ * time (the front-end mutex is held throughout). _read_cb() reads it from its
+ * start each time; -ENODATA when it is empty. Nothing is open after a failed
+ * _open(). */
+int hio_spool_backend_open(hio_spool_id id, int64_t *stored_at);
+int hio_spool_backend_read_cb(hio_spool_chunk_cb cb, void *user_data);
+void hio_spool_backend_close(void);
 int hio_spool_backend_delete(hio_spool_id id);
 
 /* Delete everything in the storage of the spool except the message `keep`

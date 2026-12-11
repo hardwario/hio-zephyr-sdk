@@ -541,6 +541,13 @@ static int chunk_cb(const void *data, size_t len, void *user_data)
 	return ret;
 }
 
+/* @p ret of a read through chunk_cb() is a storage error: neither an empty
+ * message nor an error of the callback */
+static inline bool read_failed(int ret, const struct chunk_ctx *ctx)
+{
+	return ret && ret != -ENODATA && !ctx->failed;
+}
+
 int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
 {
 	int ret;
@@ -553,11 +560,84 @@ int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
 	k_mutex_lock(&m_lock, K_FOREVER);
 
 	ret = hio_spool_backend_load_cb(id, chunk_cb, &ctx);
-	if (ret && ret != -ENODATA && !ctx.failed) {
+	if (read_failed(ret, &ctx)) {
 		cache_error(id, ret);
 	}
 
 	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+struct hio_spool_msg {
+	/* A storage error of a read, for cache_error() after the callback */
+	int err;
+};
+
+/* A callback of hio_spool_open_msg() runs, under m_lock: the backend holds
+ * one message open at a time */
+static bool m_msg_open;
+
+static int open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data)
+{
+	struct hio_spool_msg msg = {0};
+	int64_t stored_at;
+	int ret;
+
+	/* Called from the callback of another one (the mutex is recursive) */
+	if (m_msg_open) {
+		__ASSERT(false, "hio_spool_open_msg() from its callback");
+		return -EBUSY;
+	}
+
+	ret = hio_spool_backend_open(id, &stored_at);
+	if (ret) {
+		cache_error(id, ret);
+		return ret;
+	}
+
+	m_msg_open = true;
+	ret = cb(&msg, stored_at, user_data);
+	m_msg_open = false;
+
+	hio_spool_backend_close();
+
+	if (msg.err) {
+		cache_error(id, msg.err);
+	}
+
+	return ret;
+}
+
+int hio_spool_open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data)
+{
+	int ret;
+
+	if (!cb) {
+		return -EINVAL;
+	}
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+	ret = open_msg(id, cb, user_data);
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_msg_read(struct hio_spool_msg *msg, hio_spool_chunk_cb cb, void *user_data)
+{
+	struct chunk_ctx ctx = {.cb = cb, .user_data = user_data};
+	int ret;
+
+	if (!msg || !cb) {
+		return -EINVAL;
+	}
+
+	/* The callback of hio_spool_open_msg() holds m_lock */
+	ret = hio_spool_backend_read_cb(chunk_cb, &ctx);
+	if (read_failed(ret, &ctx)) {
+		msg->err = ret;
+	}
 
 	return ret;
 }

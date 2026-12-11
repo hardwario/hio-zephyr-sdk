@@ -34,9 +34,13 @@ extern "C" {
  * calls grows with the number of stored messages, as they read the spool
  * directory: hio_spool_read_after() and hio_spool_list_after() (so the export
  * of all messages one by one grows with their square) and the first call that
- * needs the state of the storage (see hio_spool_preload()). With the LittleFS
- * backend, the build fails when CONFIG_HIO_SPOOL_DEFAULT_SIZE messages of one
- * block each do not fit the partition (see the Kconfig help).
+ * needs the state of the storage (see hio_spool_preload()). A call on the
+ * message of an identifier looks it up, reading the directory up to it
+ * (LittleFS on SPI NOR flash with 4 KiB blocks: about 40 ms plus 0.5 ms per
+ * message before it); hio_spool_open_msg() looks it up once for any number of
+ * reads. With the LittleFS backend, the build fails when
+ * CONFIG_HIO_SPOOL_DEFAULT_SIZE messages of one block each do not fit the
+ * partition (see the Kconfig help).
  *
  * With CONFIG_HIO_CLOUD_SPOOL, modify the spool only through hio_cloud_spool_*
  * (see hio_cloud.h): the cloud keeps the state of the messages it sends.
@@ -50,14 +54,16 @@ extern "C" {
  * storage error the next call reads the storage again; -ENOENT that the state
  * in RAM explains (no message counted, an identifier older than the oldest
  * message, e.g. one a save dropped, or one of the last 4 messages deleted out
- * of order through the library) and an error of the hio_spool_load_cb()
- * callback are none.
+ * of order through the library) and an error of a callback
+ * (hio_spool_load_cb(), hio_spool_open_msg()) are none.
  *
  * Stack of the calling thread (static worst case of the call graph on an
  * nRF9151 build with LittleFS on SPI NOR flash, LittleFS compaction and the
  * driver paths included, logging on): about 3.6 KiB for hio_spool_save(),
- * 3.3 KiB for hio_spool_clear(), 3.1 KiB for hio_spool_load(), 2.7 KiB for
- * hio_spool_delete() and 2.1 KiB for hio_spool_peek() / hio_spool_count() /
+ * 3.3 KiB for hio_spool_clear(), 2.9 KiB for hio_spool_load() and
+ * hio_spool_open_msg() (2.2 KiB and the frames of the callback for
+ * hio_spool_msg_read() in it), 2.7 KiB for hio_spool_delete() and 2.1 KiB for
+ * hio_spool_peek() / hio_spool_count() /
  * hio_spool_preload() / hio_spool_list_after().
  */
 
@@ -78,7 +84,7 @@ typedef uint64_t hio_spool_id;
  * @brief Callback receiving a message in chunks, see hio_spool_load_cb().
  *
  * @return 0 to continue, a negative error code to stop the reading (returned
- *         by hio_spool_load_cb()).
+ *         by hio_spool_load_cb() or hio_spool_msg_read()).
  */
 typedef int (*hio_spool_chunk_cb)(const void *data, size_t len, void *user_data);
 
@@ -203,6 +209,50 @@ int hio_spool_load(hio_spool_id id, struct hio_buf *buf);
  * @retval <0 the error of the callback or other error.
  */
 int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data);
+
+/**
+ * @brief A message open in the callback of hio_spool_open_msg(), valid only
+ *        there.
+ */
+struct hio_spool_msg;
+
+/**
+ * @brief Callback of hio_spool_open_msg() with the message open.
+ *
+ * @param msg       The message, for hio_spool_msg_read() in this call.
+ * @param stored_at UTC time of the save [s], as hio_spool_get_stored_at().
+ *
+ * @return 0 or a negative error code, returned by hio_spool_open_msg().
+ */
+typedef int (*hio_spool_open_msg_cb)(struct hio_spool_msg *msg, int64_t stored_at,
+				     void *user_data);
+
+/**
+ * @brief Open the message @p id and call @p cb with it.
+ *
+ * Looks the message up once (see the cost of a lookup above) for any number
+ * of reads with hio_spool_msg_read() in @p cb. @p cb runs with the library
+ * mutex held and must not call any other hio_spool function: an open from it
+ * fails with -EBUSY (and an __ASSERT()).
+ *
+ * @retval 0       or the value of @p cb.
+ * @retval -EINVAL @p cb is NULL.
+ * @retval -ENOENT no message @p id (@p cb not called).
+ * @retval -EBUSY  called from the callback of another open (@p cb not
+ *                 called).
+ * @retval <0      other error (@p cb not called when the open failed).
+ */
+int hio_spool_open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data);
+
+/**
+ * @brief Read the open message @p msg from its start, as hio_spool_load_cb().
+ *
+ * @retval 0        on success.
+ * @retval -EINVAL  @p msg or @p cb is NULL.
+ * @retval -ENODATA the message is empty (@p cb not called).
+ * @retval <0       the error of @p cb or other error.
+ */
+int hio_spool_msg_read(struct hio_spool_msg *msg, hio_spool_chunk_cb cb, void *user_data);
 
 /**
  * @brief Append the oldest message to @p buf and delete it, atomically.

@@ -26,6 +26,7 @@
 #include <zephyr/storage/flash_map.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
+#include <zephyr/ztest_error_hook.h>
 
 /* Standard includes */
 #include <errno.h>
@@ -89,6 +90,15 @@ static int m_scan_ret;
 /* When set, the directory read of the backend that many reads from now fails
  * with -EIO (test_fs_readdir()) */
 static int m_readdir_fail_in;
+
+/* When set, the next read or seek in a file of the backend fails with it
+ * (test_fs_read(), test_fs_seek()) */
+static int m_read_ret;
+static int m_seek_ret;
+
+/* When set, the next read in a file of the backend finds its end, as in a
+ * file shorter than its size (test_fs_read()) */
+static bool m_read_eof;
 
 FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(m_lfs_data);
 
@@ -158,6 +168,9 @@ static void before(void *fixture)
 	m_unlink_ret = 0;
 	m_scan_ret = 0;
 	m_readdir_fail_in = 0;
+	m_read_ret = 0;
+	m_seek_ret = 0;
+	m_read_eof = false;
 
 	remove_spool_dir();
 
@@ -282,6 +295,62 @@ static int count_scans(int expected)
 	zassert_equal(count(), expected);
 
 	return m_scans - scans;
+}
+
+/* File operations of the backend (CMakeLists.txt routes its calls of
+ * fs_open(), fs_stat(), fs_read() and fs_seek() here): the opens and stats
+ * counted, a read or seek failed with m_read_ret or m_seek_ret */
+static int m_opens;
+static int m_stats;
+
+int test_fs_open(struct fs_file_t *zfp, const char *name, fs_mode_t flags)
+{
+	m_opens++;
+
+	return fs_open(zfp, name, flags);
+}
+
+int test_fs_stat(const char *path, struct fs_dirent *entry)
+{
+	m_stats++;
+
+	return fs_stat(path, entry);
+}
+
+ssize_t test_fs_read(struct fs_file_t *zfp, void *ptr, size_t size)
+{
+	if (m_read_ret) {
+		int ret = m_read_ret;
+		m_read_ret = 0;
+		return ret;
+	}
+
+	if (m_read_eof) {
+		m_read_eof = false;
+		return 0;
+	}
+
+	return fs_read(zfp, ptr, size);
+}
+
+int test_fs_seek(struct fs_file_t *zfp, off_t offset, int whence)
+{
+	if (m_seek_ret) {
+		int ret = m_seek_ret;
+		m_seek_ret = 0;
+		return ret;
+	}
+
+	return fs_seek(zfp, offset, whence);
+}
+
+/* Failed __ASSERT()s a test expected (ztest_set_assert_valid()): counted, the
+ * call goes on (CONFIG_ASSERT_TEST); an unexpected one still panics */
+static int m_asserts;
+
+void ztest_post_assert_fail_hook(void)
+{
+	m_asserts++;
 }
 
 /* Directory entries read by the backend (CMakeLists.txt routes its calls of
@@ -600,6 +669,16 @@ static int count_chunk(const void *data, size_t len, void *user_data)
 	return 0;
 }
 
+static int count_open(struct hio_spool_msg *msg, int64_t stored_at, void *user_data)
+{
+	ARG_UNUSED(msg);
+	ARG_UNUSED(stored_at);
+
+	(*(int *)user_data)++;
+
+	return 0;
+}
+
 ZTEST(hio_spool, test_alias_id_enoent)
 {
 	static const uint64_t offsets[] = {
@@ -624,6 +703,9 @@ ZTEST(hio_spool, test_alias_id_enoent)
 		zassert_equal(hio_spool_get_stored_at(id + offsets[i], &stored_at), -ENOENT,
 			      "offset %zu", i);
 		zassert_equal(hio_spool_load_cb(id + offsets[i], count_chunk, &calls), -ENOENT,
+			      "offset %zu", i);
+		zassert_equal(calls, 0);
+		zassert_equal(hio_spool_open_msg(id + offsets[i], count_open, &calls), -ENOENT,
 			      "offset %zu", i);
 		zassert_equal(calls, 0);
 
@@ -2714,6 +2796,402 @@ ZTEST(hio_spool, test_scan_cost_block64k)
 	zassert_equal(peek_cost.max, 0, "peek read the flash");
 	zassert_equal(count_cost.max, 0, "count read the flash");
 	zassert_equal(save_scans, 0, "a save scanned");
+}
+
+/* hio_spool_open_msg(), one lookup per load ---------------------------------*/
+
+/* A message of three chunks (128 + 128 + 44 bytes) */
+#define OPEN_LEN 300
+
+/* The callback of hio_spool_open_msg() */
+struct open_ctx {
+	/* Reads of the message in the callback, each from its start into c */
+	int reads;
+	/* Armed in the callback, before its reads (the open seeks as well) */
+	int seek_ret;
+	/* Returned when the reads went well */
+	int ret;
+	int calls;
+	int64_t stored_at;
+	struct chunks c;
+};
+
+static void open_reset(struct open_ctx *o, int reads)
+{
+	memset(o, 0, sizeof(*o));
+	o->reads = reads;
+}
+
+static int open_cb(struct hio_spool_msg *msg, int64_t stored_at, void *user_data)
+{
+	struct open_ctx *o = user_data;
+
+	o->calls++;
+	o->stored_at = stored_at;
+	m_seek_ret = o->seek_ret;
+
+	for (int i = 0; i < o->reads; i++) {
+		int ret = hio_spool_msg_read(msg, collect_chunk, &o->c);
+		if (ret) {
+			return ret;
+		}
+	}
+
+	return o->ret;
+}
+
+/* The reads of the callback each gave the whole message `idx` (save_big()) */
+static void assert_open_reads(const struct open_ctx *o, int idx)
+{
+	fill_big(OPEN_LEN, idx);
+
+	zassert_equal(o->calls, 1);
+	zassert_equal(o->c.len, o->reads * OPEN_LEN);
+	zassert_true(o->c.max_len <= 128, "chunk of %zu bytes", o->c.max_len);
+
+	for (int i = 0; i < o->reads; i++) {
+		zassert_mem_equal(&o->c.data[i * OPEN_LEN], m_big, OPEN_LEN, "read %d", i);
+	}
+}
+
+/* Each read of an open message gives all of it; one lookup in all */
+ZTEST(hio_spool, test_open_reads_each_time_one_lookup)
+{
+	static struct open_ctx o;
+	hio_spool_id id;
+	int opens;
+	int stats;
+
+	zassert_ok(save_big(OPEN_LEN, 7, &id));
+
+	open_reset(&o, 3);
+	opens = m_opens;
+	stats = m_stats;
+	zassert_ok(hio_spool_open_msg(id, open_cb, &o));
+	zassert_equal(m_opens - opens, 1);
+	zassert_equal(m_stats - stats, 0);
+
+	assert_open_reads(&o, 7);
+	zassert_equal(o.stored_at, TS_BASE_S + 7);
+	zassert_equal(count(), 1);
+}
+
+/* No message: the callback is not called; the cache scans only for one gone
+ * behind the spool */
+ZTEST(hio_spool, test_open_missing_enoent)
+{
+	static struct open_ctx o;
+	hio_spool_id ids[3];
+
+	save_abc(ids);
+	zassert_ok(hio_spool_delete(ids[1]));
+	zassert_equal(count(), 2);
+
+	open_reset(&o, 1);
+	zassert_equal(hio_spool_open_msg(ids[1], open_cb, &o), -ENOENT);
+	zassert_equal(o.calls, 0);
+	zassert_equal(count_scans(2), 0);
+
+	zassert_ok(fs_unlink(DIR_SPOOL "/2026-01-01T00-00-02-000Z"));
+	zassert_equal(hio_spool_open_msg(ids[2], open_cb, &o), -ENOENT);
+	zassert_equal(o.calls, 0);
+	zassert_equal(count_scans(1), 1);
+}
+
+ZTEST(hio_spool, test_open_empty_enodata)
+{
+	static struct open_ctx o;
+
+	create_raw_file("2026-01-01T00-00-00-000Z", NULL, 0);
+	zassert_equal(count(), 1);
+
+	open_reset(&o, 1);
+	zassert_equal(hio_spool_open_msg(ID_BASE, open_cb, &o), -ENODATA);
+	zassert_equal(o.calls, 1);
+	zassert_equal(o.c.calls, 0);
+	zassert_equal(count_scans(1), 0);
+}
+
+/* An error of the chunk callback or of the callback of the open is no storage
+ * error */
+ZTEST(hio_spool, test_open_cb_error_keeps_cache)
+{
+	static struct open_ctx o;
+	hio_spool_id id;
+
+	zassert_ok(save_big(OPEN_LEN, 7, &id));
+	zassert_equal(count(), 1);
+
+	open_reset(&o, 1);
+	o.c.fail_at = 2;
+	zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+	zassert_equal(o.c.calls, 2);
+	zassert_equal(count_scans(1), 0);
+
+	open_reset(&o, 1);
+	o.ret = -EIO;
+	zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+	assert_open_reads(&o, 7);
+	zassert_equal(count_scans(1), 0);
+}
+
+/* A storage error of a read makes the spool read the storage again */
+ZTEST(hio_spool, test_open_read_error_rescans)
+{
+	static struct open_ctx o;
+	hio_spool_id id;
+
+	zassert_ok(save_big(OPEN_LEN, 7, &id));
+	zassert_equal(count(), 1);
+
+	open_reset(&o, 1);
+	m_read_ret = -EIO;
+	zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+	zassert_equal(o.c.calls, 0);
+	zassert_equal(count_scans(1), 1);
+
+	open_reset(&o, 1);
+	o.seek_ret = -EIO;
+	zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+	zassert_equal(o.c.calls, 0);
+	zassert_equal(count_scans(1), 1);
+}
+
+/* More failed loads than LittleFS has open files */
+#define CLOSE_TRIES 6
+BUILD_ASSERT(CLOSE_TRIES > CONFIG_FS_LITTLEFS_NUM_FILES);
+
+/* Every error after the open of a message closes its file */
+ZTEST(hio_spool, test_open_closes_file)
+{
+	static struct open_ctx o;
+	static struct chunks c;
+	HIO_BUF_DEFINE(buf, OPEN_LEN);
+	HIO_BUF_DEFINE(small, 8);
+	hio_spool_id id;
+	int calls = 0;
+
+	create_raw_file("2026-01-01T00-00-00-000Z", NULL, 0);
+	zassert_ok(save_big(OPEN_LEN, 7, &id));
+
+	for (int i = 0; i < CLOSE_TRIES; i++) {
+		/* Empty */
+		zassert_equal(hio_spool_load(ID_BASE, &buf), -ENODATA, "try %d", i);
+		zassert_equal(hio_spool_load_cb(ID_BASE, count_chunk, &calls), -ENODATA);
+		open_reset(&o, 1);
+		zassert_equal(hio_spool_open_msg(ID_BASE, open_cb, &o), -ENODATA);
+
+		/* Bigger than the buffer */
+		zassert_equal(hio_spool_load(id, &small), -EFBIG);
+
+		/* An error of the chunk callback */
+		memset(&c, 0, sizeof(c));
+		c.fail_at = 1;
+		zassert_equal(hio_spool_load_cb(id, collect_chunk, &c), -EIO);
+		open_reset(&o, 1);
+		o.c.fail_at = 1;
+		zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+
+		/* An error of the callback of the open */
+		open_reset(&o, 1);
+		o.ret = -ENODEV;
+		zassert_equal(hio_spool_open_msg(id, open_cb, &o), -ENODEV);
+
+		/* A read of the file fails */
+		m_read_ret = -EIO;
+		zassert_equal(hio_spool_load(id, &buf), -EIO);
+		m_read_ret = -EIO;
+		zassert_equal(hio_spool_load_cb(id, count_chunk, &calls), -EIO);
+		open_reset(&o, 1);
+		m_read_ret = -EIO;
+		zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+
+		/* A seek in the file fails: at its open, or before a read */
+		m_seek_ret = -EIO;
+		zassert_equal(hio_spool_load(id, &buf), -EIO);
+		m_seek_ret = -EIO;
+		zassert_equal(hio_spool_load_cb(id, count_chunk, &calls), -EIO);
+		open_reset(&o, 1);
+		m_seek_ret = -EIO;
+		zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+		zassert_equal(o.calls, 0);
+		open_reset(&o, 1);
+		o.seek_ret = -EIO;
+		zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+		zassert_equal(o.calls, 1);
+	}
+
+	zassert_equal(calls, 0);
+	zassert_equal(hio_buf_get_used(&buf), 0);
+
+	open_reset(&o, 2);
+	zassert_ok(hio_spool_open_msg(id, open_cb, &o));
+	assert_open_reads(&o, 7);
+
+	zassert_ok(hio_spool_load(id, &buf));
+	zassert_equal(hio_buf_get_used(&buf), OPEN_LEN);
+	zassert_mem_equal(hio_buf_get_mem(&buf), m_big, OPEN_LEN);
+}
+
+/* A file that ends before its size is a storage error */
+ZTEST(hio_spool, test_read_ends_early_eio)
+{
+	static struct open_ctx o;
+	static struct chunks c;
+	HIO_BUF_DEFINE(buf, OPEN_LEN);
+	hio_spool_id id;
+
+	zassert_ok(save_big(OPEN_LEN, 7, &id));
+	zassert_equal(count(), 1);
+
+	m_read_eof = true;
+	zassert_equal(hio_spool_load(id, &buf), -EIO);
+	zassert_equal(hio_buf_get_used(&buf), 0);
+	zassert_equal(count_scans(1), 1);
+
+	memset(&c, 0, sizeof(c));
+	m_read_eof = true;
+	zassert_equal(hio_spool_load_cb(id, collect_chunk, &c), -EIO);
+	zassert_equal(c.calls, 0);
+	zassert_equal(count_scans(1), 1);
+
+	open_reset(&o, 1);
+	m_read_eof = true;
+	zassert_equal(hio_spool_open_msg(id, open_cb, &o), -EIO);
+	zassert_equal(o.c.calls, 0);
+	zassert_equal(count_scans(1), 1);
+}
+
+/* The callback of hio_spool_open_msg() that opens another message */
+struct nested_ctx {
+	hio_spool_id other;
+	int ret;
+	struct open_ctx inner;
+	struct open_ctx outer;
+};
+
+static int nested_open_cb(struct hio_spool_msg *msg, int64_t stored_at, void *user_data)
+{
+	struct nested_ctx *n = user_data;
+
+	ztest_set_assert_valid(true);
+	n->ret = hio_spool_open_msg(n->other, open_cb, &n->inner);
+	ztest_set_assert_valid(false);
+
+	return open_cb(msg, stored_at, &n->outer);
+}
+
+/* An open from the callback of another one is refused (one message open at a
+ * time); the outer one goes on */
+ZTEST(hio_spool, test_open_nested_ebusy)
+{
+	static struct nested_ctx n;
+	hio_spool_id ids[2];
+
+	zassert_ok(save_big(OPEN_LEN, 7, &ids[0]));
+	zassert_ok(save_big(OPEN_LEN, 8, &ids[1]));
+	zassert_equal(count(), 2);
+
+	memset(&n, 0, sizeof(n));
+	n.other = ids[1];
+	open_reset(&n.inner, 1);
+	open_reset(&n.outer, 1);
+	m_asserts = 0;
+
+	zassert_ok(hio_spool_open_msg(ids[0], nested_open_cb, &n));
+	zassert_equal(n.ret, -EBUSY);
+	zassert_equal(m_asserts, 1);
+	zassert_equal(n.inner.calls, 0);
+	assert_open_reads(&n.outer, 7);
+	zassert_equal(count_scans(2), 0);
+}
+
+/* No assertions here - a failure would end the test with the lock held */
+static int lock_probe_open(struct hio_spool_msg *msg, int64_t stored_at, void *user_data)
+{
+	ARG_UNUSED(msg);
+	ARG_UNUSED(stored_at);
+
+	return lock_probe_chunk(NULL, 0, user_data);
+}
+
+ZTEST(hio_spool, test_open_holds_lock)
+{
+	hio_spool_id id;
+	struct lock_probe probe = {0};
+
+	m_helper_done = false;
+
+	save("locked", &id);
+
+	zassert_ok(hio_spool_open_msg(id, lock_probe_open, &probe));
+	zassert_ok(k_thread_join(&m_helper_thread, K_SECONDS(1)));
+	zassert_false(probe.helper_done_in_cb, "hio_spool_count() ran during the callback");
+	zassert_true(m_helper_done);
+}
+
+/* A load finds its message once, without a stat */
+ZTEST(hio_spool, test_load_one_lookup)
+{
+	hio_spool_id id;
+	int opens;
+	int stats;
+
+	save("message", &id);
+
+	opens = m_opens;
+	stats = m_stats;
+	assert_str_content(id, "message");
+	zassert_equal(m_opens - opens, 1);
+	zassert_equal(m_stats - stats, 0);
+}
+
+ZTEST(hio_spool, test_load_cb_one_lookup)
+{
+	static struct chunks c;
+	hio_spool_id id;
+	int opens;
+	int stats;
+
+	memset(&c, 0, sizeof(c));
+	zassert_ok(save_big(OPEN_LEN, 7, &id));
+
+	opens = m_opens;
+	stats = m_stats;
+	zassert_ok(hio_spool_load_cb(id, collect_chunk, &c));
+	zassert_equal(m_opens - opens, 1);
+	zassert_equal(m_stats - stats, 0);
+	zassert_equal(c.len, OPEN_LEN);
+	zassert_mem_equal(c.data, m_big, OPEN_LEN);
+}
+
+/* hio_spool_msg_read() with a NULL argument, in the callback */
+static int args_open_cb(struct hio_spool_msg *msg, int64_t stored_at, void *user_data)
+{
+	int *rets = user_data;
+	int calls = 0;
+
+	ARG_UNUSED(stored_at);
+
+	rets[0] = hio_spool_msg_read(NULL, count_chunk, &calls);
+	rets[1] = hio_spool_msg_read(msg, NULL, &calls);
+
+	return calls;
+}
+
+ZTEST(hio_spool, test_open_args)
+{
+	hio_spool_id id;
+	int rets[2] = {0};
+
+	save("message", &id);
+
+	zassert_equal(hio_spool_open_msg(id, NULL, NULL), -EINVAL);
+
+	zassert_ok(hio_spool_open_msg(id, args_open_cb, rets));
+	zassert_equal(rets[0], -EINVAL);
+	zassert_equal(rets[1], -EINVAL);
+	zassert_equal(count(), 1);
 }
 
 ZTEST_SUITE(hio_spool, NULL, setup, before, NULL, NULL);

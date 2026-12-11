@@ -57,8 +57,10 @@ set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool.c PROPERTIES
 )
 
 # The backend reads the directory through test_fs_readdir() in
-# src/test_spool.c, which counts the entries read, and deletes through
-# test_fs_unlink(), which can fail a delete
+# src/test_spool.c, which counts the entries read, deletes through
+# test_fs_unlink(), which can fail a delete, opens and stats files through
+# test_fs_open() and test_fs_stat(), which count them, and reads and seeks
+# through test_fs_read() and test_fs_seek(), which can fail
 set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool_littlefs.c PROPERTIES
-	COMPILE_OPTIONS "-Dfs_readdir(dir,entry)=test_fs_readdir(dir,entry);-Dfs_unlink(path)=test_fs_unlink(path)"
+	COMPILE_OPTIONS "-Dfs_readdir(dir,entry)=test_fs_readdir(dir,entry);-Dfs_unlink(path)=test_fs_unlink(path);-Dfs_open(zfp,name,flags)=test_fs_open(zfp,name,flags);-Dfs_stat(path,entry)=test_fs_stat(path,entry);-Dfs_read(zfp,ptr,size)=test_fs_read(zfp,ptr,size);-Dfs_seek(zfp,offset,whence)=test_fs_seek(zfp,offset,whence)"
 )
