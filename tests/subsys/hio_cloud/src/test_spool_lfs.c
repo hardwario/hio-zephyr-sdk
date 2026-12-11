@@ -48,6 +48,18 @@
 /* hio_spool.c, CONFIG_ZTEST only: drops the state in RAM as a reboot does */
 void hio_spool_test_reboot(void);
 
+/* hio_cloud_spool.c, CONFIG_ZTEST only: drops the identifiers of the last
+ * listing of a page, as a reboot does */
+void hio_cloud_spool_test_reset(void);
+
+/* A reboot: the state in RAM of the spool and of the pages is gone (the
+ * identifiers may repeat with the RTC stub fixed) */
+static void reboot(void)
+{
+	hio_spool_test_reboot();
+	hio_cloud_spool_test_reset();
+}
+
 /* No MCUboot in the test: the largest partition of native_sim */
 #define TEST_PARTITION slot1_partition
 
@@ -211,6 +223,7 @@ static void before(void *fixture)
 	g_stub_claim_token = VEC_TOKEN;
 
 	zassert_ok(hio_spool_clear());
+	hio_cloud_spool_test_reset();
 	zassert_ok(hio_cloud_spool_lock(K_NO_WAIT));
 	hio_cloud_spool_set_inflight(NULL);
 	hio_cloud_spool_set_sent(NULL);
@@ -491,7 +504,7 @@ ZTEST(hio_cloud_spool_lfs, test_empty_file_deleted_on_the_way)
 
 	/* Older than the test message; the library reads the directory again */
 	add_empty_file(RTC_TS - 10);
-	hio_spool_test_reboot();
+	reboot();
 	zassert_equal(count_files(NULL), 2);
 
 	zassert_ok(read_line(NULL, &id, &line));
@@ -500,7 +513,7 @@ ZTEST(hio_cloud_spool_lfs, test_empty_file_deleted_on_the_way)
 	zassert_equal(count_files(NULL), 1);
 
 	add_empty_file(RTC_TS - 20);
-	hio_spool_test_reboot();
+	reboot();
 	zassert_equal(count_files(NULL), 2);
 
 	zassert_ok(pop_line(&id, &line));
@@ -652,13 +665,17 @@ static int lfs_page_end_cb(hio_spool_id id, int err, void *user_data)
 	return 0;
 }
 
-static int lfs_page(const hio_spool_id *after, int count)
+static int lfs_page_ex(const hio_spool_id *after, int count, k_timeout_t page_time)
 {
 	memset(&m_lfs_page, 0, sizeof(m_lfs_page));
 
-	return hio_cloud_spool_read_page(after, count, K_SECONDS(1), K_SECONDS(60),
-					 &m_lfs_page.id, lfs_page_line_cb, lfs_page_end_cb,
-					 &m_lfs_page);
+	return hio_cloud_spool_read_page(after, count, K_SECONDS(1), page_time, &m_lfs_page.id,
+					 lfs_page_line_cb, lfs_page_end_cb, &m_lfs_page);
+}
+
+static int lfs_page(const hio_spool_id *after, int count)
+{
+	return lfs_page_ex(after, count, K_SECONDS(60));
 }
 
 /* The page holds the lines of the test messages @p first.. in order */
@@ -711,7 +728,7 @@ ZTEST(hio_cloud_spool_lfs, test_lfs_page_relist_after_batch)
 	 * second fake() */
 	zassert_ok(hio_cloud_spool_fake(1, K_SECONDS(1)));
 	add_empty_file(RTC_TS + 1);
-	hio_spool_test_reboot();
+	reboot();
 	zassert_ok(hio_cloud_spool_fake(2, K_SECONDS(1)));
 	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
 	zassert_equal(ids[1], (RTC_TS + 1) * 1000);
@@ -729,4 +746,88 @@ ZTEST(hio_cloud_spool_lfs, test_lfs_page_relist_after_batch)
 	zassert_equal(m_lists, 2);
 	/* The empty message in flight stays */
 	zassert_equal(count_files(NULL), ARRAY_SIZE(ids));
+}
+
+/* Pages of one line each (the time is up after the first message) go on with
+ * the identifiers of a listing: one walk for every batch, none for a message
+ * saved meanwhile, which comes in order with the next listing */
+ZTEST(hio_cloud_spool_lfs, test_lfs_page_reuse)
+{
+	static hio_spool_id got[71];
+	static hio_spool_id ids[71];
+	hio_spool_id *after = NULL;
+	int pages = 0;
+	int lines = 0;
+
+	g_hio_spool_config.size = 100;
+	zassert_ok(hio_cloud_spool_fake(70, K_SECONDS(10)));
+
+	m_lists = 0;
+
+	for (;;) {
+		zassert_ok(lfs_page_ex(after, INT_MAX, K_NO_WAIT));
+		pages++;
+
+		if (!m_lfs_page.ends) {
+			break;
+		}
+
+		zassert_equal(m_lfs_page.ends, 1, "page %d", pages);
+		zassert_true(lines < ARRAY_SIZE(got), "page %d", pages);
+		zassert_ok(m_lfs_page.end_err[0]);
+		got[lines] = m_lfs_page.end_id[0];
+		after = &got[lines++];
+
+		if (pages == 30) {
+			zassert_ok(hio_cloud_spool_fake(1, K_SECONDS(1)));
+		}
+	}
+
+	zassert_equal(pages, 72);
+	zassert_equal(m_lists, 3);
+
+	/* Every stored message once, in order, the new one last */
+	zassert_equal(lines, ARRAY_SIZE(ids));
+	zassert_equal(count_files(NULL), ARRAY_SIZE(ids));
+	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
+	zassert_mem_equal(got, ids, sizeof(ids));
+}
+
+/* A page goes on with a listing made before the spool read its state, after
+ * a clear and a save with the clock behind the listed messages: the new
+ * message has a higher identifier (hio_spool_list_after()), so the page finds
+ * it */
+ZTEST(hio_cloud_spool_lfs, test_lfs_page_reuse_needs_new_id_above_listing)
+{
+	/* Below the time of the RTC stub, so that the bound of the identifiers
+	 * stays below the saves of the other tests */
+	const int64_t ts = RTC_TS - 10;
+	hio_spool_id ids[3];
+	hio_spool_id id;
+
+	/* From an empty spool with no bound of the identifiers */
+	reboot();
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		g_stub_rtc_ts = ts + 2 * i;
+		zassert_ok(hio_cloud_spool_fake(1, K_SECONDS(1)));
+	}
+
+	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
+	zassert_equal(ids[0], ts * 1000);
+	zassert_equal(ids[2], (ts + 4) * 1000);
+
+	/* The state read nowhere before the listing */
+	reboot();
+
+	zassert_ok(lfs_page_ex(NULL, INT_MAX, K_NO_WAIT));
+	assert_lfs_page(ids, 0, 1);
+
+	zassert_ok(hio_cloud_spool_clear(K_SECONDS(1)));
+	g_stub_rtc_ts = ts + 1;
+	zassert_ok(hio_cloud_spool_fake(1, K_SECONDS(1)));
+	zassert_ok(hio_spool_peek(&id));
+
+	zassert_ok(lfs_page_ex(&ids[0], INT_MAX, K_NO_WAIT));
+	assert_lfs_page(&id, 0, 1);
 }

@@ -32,6 +32,9 @@
 #define FAKE_SPOOL_LOG_MAX   64
 /* stored_at of a save unless the test sets g_fake_spool.save_ts */
 #define FAKE_SPOOL_TS        1763461760
+/* What an injected error of list_after leaves in ids[0], as a walk that fails
+ * halfway may: no message has it */
+#define FAKE_SPOOL_ID_JUNK   0xdeadbeefULL
 
 /* The functions of the library, for counters and error injection */
 enum fake_spool_fn {
@@ -64,7 +67,8 @@ struct fake_spool {
 	/* Called at the start of each load, load_cb and delete with its
 	 * identifier, and of each list_after with its bound (0 for none), in the
 	 * calling thread and outside the mutex of the fake (it may sleep); a
-	 * nonzero return fails the call with it, changing nothing */
+	 * nonzero return fails the call with it, changing nothing (but ids[0]
+	 * of list_after, see FAKE_SPOOL_ID_JUNK) */
 	int (*id_hook)(enum fake_spool_fn fn, hio_spool_id id);
 	/* The load_cb call (1-based, as counted in calls[]) that fails with
 	 * late_err after its first chunk went to the callback, 0 for none */
@@ -96,7 +100,8 @@ struct fake_spool_msg {
 void fake_spool_reset(void);
 
 /* The next call of @p fn fails with @p err (once); nothing is changed by it.
- * pop sets *id to the oldest message (0 when empty), as the library does. */
+ * pop sets *id to the oldest message (0 when empty), as the library does;
+ * list_after writes FAKE_SPOOL_ID_JUNK into ids[0]. */
 void fake_spool_fail_next(enum fake_spool_fn fn, int err);
 
 /* Stores a message behind the API (no counter, no log, no limits but the

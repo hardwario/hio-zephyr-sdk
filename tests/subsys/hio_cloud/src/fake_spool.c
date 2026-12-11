@@ -376,7 +376,9 @@ int hio_spool_list_after(const hio_spool_id *after, hio_spool_id *ids, size_t ma
 		ret = err;
 	}
 
-	if (!ret) {
+	if (ret) {
+		ids[0] = FAKE_SPOOL_ID_JUNK;
+	} else {
 		size_t count = 0;
 
 		for (struct slot *s = first_after(bound); s && count < max;

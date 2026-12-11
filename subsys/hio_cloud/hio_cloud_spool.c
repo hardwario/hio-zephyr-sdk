@@ -582,9 +582,26 @@ int hio_cloud_spool_pop(hio_spool_id *id, hio_cloud_spool_line_cb cb, void *user
 	return ret;
 }
 
-/* The identifiers of a page, under m_page_lock */
+/* The identifiers of the last listing of a page, under m_page_lock: every
+ * message stored at the listing above m_page_bound (0 for a listing from the
+ * oldest one, no bound is below it) up to m_page_ids[m_page_n - 1]. A message
+ * saved since has a higher identifier (see hio_spool_list_after()), so a page
+ * after a bound in that range goes on with them instead of walking the
+ * spool. */
 static K_MUTEX_DEFINE(m_page_lock);
 static hio_spool_id m_page_ids[HIO_CLOUD_SPOOL_PAGE_BATCH];
+static size_t m_page_n;
+static hio_spool_id m_page_bound;
+
+#if defined(CONFIG_ZTEST)
+/* A reboot for the tests: the identifiers of the last listing are gone */
+void hio_cloud_spool_test_reset(void)
+{
+	k_mutex_lock(&m_page_lock, K_FOREVER);
+	m_page_n = 0;
+	k_mutex_unlock(&m_page_lock);
+}
+#endif
 
 /* Writes out the line of the message x->id of a page; the spool lock must be
  * held and *x->id_out be HIO_CLOUD_SPOOL_ID_NONE (it tells whether part of
@@ -628,39 +645,76 @@ static int page_msg_locked(struct export_ctx *x)
 	return ret;
 }
 
+/* Lists the identifiers of up to @p max messages after @p bound (NULL: from
+ * the oldest one) into m_page_ids, which @p bound may point into; none on
+ * an error or when there is no such message (0). m_page_lock must be
+ * held. */
+static int page_list(const hio_spool_id *bound, size_t max)
+{
+	int ret;
+
+	/* Before the listing overwrites it */
+	m_page_bound = bound ? *bound : 0;
+
+	/* Without the spool lock: the sends wait only for the mutex of the
+	 * library */
+	ret = hio_spool_list_after(bound, m_page_ids, max, &m_page_n);
+	if (ret == -ENOENT) {
+		return 0;
+	} else if (ret) {
+		LOG_ERR("Call `hio_spool_list_after` failed: %d", ret);
+	}
+
+	return ret;
+}
+
+/* Index of the first identifier of the last listing above *after, or -1 when
+ * that listing does not hold all the messages after it; m_page_lock must be
+ * held */
+static int page_resume(const hio_spool_id *after)
+{
+	int i = 0;
+
+	if (!after || !m_page_n || *after >= m_page_ids[m_page_n - 1] ||
+	    *after < m_page_bound) {
+		return -1;
+	}
+
+	while (m_page_ids[i] <= *after) {
+		i++;
+	}
+
+	return i;
+}
+
 /* The page of hio_cloud_spool_read_page(); m_page_lock must be held */
 static int read_page(const hio_spool_id *after, int count, k_timeout_t lock_timeout,
 		     k_timeout_t page_time, struct export_ctx *x, hio_cloud_spool_end_cb end_cb)
 {
 	size_t max = MIN((size_t)count, ARRAY_SIZE(m_page_ids));
-	const hio_spool_id *bound = after;
-	/* No limit until the first listing */
-	k_timepoint_t end = sys_timepoint_calc(K_FOREVER);
-	bool listed = false;
+	int i = page_resume(after);
+	/* Only a listing of this page tells the end of the spool */
+	bool listed = i < 0;
+	k_timepoint_t end;
 	int done = 0;
-	size_t n;
 	int ret;
 
-	for (;;) {
-		/* Without the spool lock: the sends wait only for the mutex of
-		 * the library */
-		ret = hio_spool_list_after(bound, m_page_ids, max, &n);
-		if (ret == -ENOENT) {
-			return 0;
-		} else if (ret) {
-			LOG_ERR("Call `hio_spool_list_after` failed: %d", ret);
+	if (listed) {
+		ret = page_list(after, max);
+		if (ret) {
 			return ret;
 		}
 
-		/* From the end of the first listing, which can take long deep in
-		 * the spool */
-		if (!listed) {
-			end = sys_timepoint_calc(page_time);
-			listed = true;
-		}
+		i = 0;
+	}
 
-		for (size_t i = 0; i < n; i++) {
-			if (done && sys_timepoint_expired(end)) {
+	/* From when the page has its identifiers: the end of its listing, which
+	 * can take long deep in the spool, or its start */
+	end = sys_timepoint_calc(page_time);
+
+	for (;;) {
+		for (; i < (int)m_page_n; i++) {
+			if (done == count || (done && sys_timepoint_expired(end))) {
 				return 0;
 			}
 
@@ -696,15 +750,20 @@ static int read_page(const hio_spool_id *after, int count, k_timeout_t lock_time
 			}
 		}
 
-		/* One batch a page; a short one reached the end of the spool */
-		if (done || n < max) {
+		/* One batch (or the rest of it) a page; a short one this page
+		 * listed reached the end of the spool */
+		if (done || (listed && m_page_n < max)) {
 			return 0;
 		}
 
-		/* A full batch (n == max) skipped silently: list on after its
-		 * last identifier, which the listing may overwrite (see
-		 * hio_spool_list_after()) */
-		bound = &m_page_ids[n - 1];
+		/* Every message skipped silently: list on after the last one */
+		ret = page_list(&m_page_ids[m_page_n - 1], max);
+		if (ret) {
+			return ret;
+		}
+
+		listed = true;
+		i = 0;
 	}
 }
 

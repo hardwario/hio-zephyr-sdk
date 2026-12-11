@@ -127,11 +127,14 @@ than `<id>` (without it from the oldest one), oldest first, at most `<count>`
 of them (1 or more, without it no limit) and at most 64. Go on with the
 `<id>` of the last `$SPOOL:` line of the page; a page of only `OK` is the end
 of the spool. The page lists the messages in one walk of the storage, then
-writes them out one by one, and the sends get the spool lock in between.
+writes them out one by one, and the sends get the spool lock in between. A
+page that goes on from an `<id>` of the last walk takes its messages from
+that walk, so a new walk comes once per 64 messages.
 
-- The page ends 5 s after the end of its walk (the line being written out is
-  finished). Its first message waits up to 30 s for the spool lock
-  (`ERROR: "-11"`), so a page is never empty for lack of time.
+- The page ends 5 s after the end of its walk, or after its start when it
+  does not walk (the line being written out is finished). Its first message
+  waits up to 30 s for the spool lock (`ERROR: "-11"`), so a page is never
+  empty for lack of time.
 - A message that cannot be exported now gets `$SPOOL: <id>,""` as above and
   the page goes on; it counts toward `<count>`, and its `<id>` is a place to
   go on from. An error of the device ends the page with `ERROR` without it.
@@ -148,13 +151,22 @@ writes them out one by one, and the sends get the spool lock in between.
   to `<id>`, or a fixed 90 s; a `cloud spool export` running at the same
   time adds up to 30 s. This is the typical bound, not a strict one: in rare
   cases each message left out before the first line waits up to 30 s more
-  for the spool lock, and a batch left out entirely repeats the walk.
+  for the spool lock, and a batch left out entirely repeats the walk (from
+  the end of the last walk for a page that goes on with it: up to D + 127
+  messages).
 - The walk takes about 20 ms per stored message up to `<id>` (wimber,
   measured up to 100 messages) and holds the mutex of the spool library. A
   message the cloud stores meanwhile waits for it, so a write-ahead send may
   lack the time for its transfer and stay stored. A deep spool is therefore
   best exported with the deletes in between (below), so that each page
-  starts near the oldest message.
+  starts near the oldest message; without them, the pages that go on with
+  each other walk once per 64 messages.
+- A message deleted ahead of the export (`"delete"`, a write-ahead send)
+  costs a lookup; past the few out-of-order deletes the spool library
+  remembers (see `hio_spool.h`) within the rest of a walk, each further one
+  may cost a new scan of the storage, as long as the walk.
+- A file added to the storage behind the spool among the messages of the
+  last walk is not shown by the pages that go on with that walk.
 - `<id>` is valid within one session only: after a restart of the device or
   of the application start without it (with an empty spool and the clock
   set back, identifiers can repeat).
