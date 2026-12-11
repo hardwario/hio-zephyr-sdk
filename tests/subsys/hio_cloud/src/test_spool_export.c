@@ -416,7 +416,7 @@ static hio_spool_id add_bad(void)
 }
 
 /* A message whose line goes to the callback in more than one piece, the
- * first one during the first chunk of its load */
+ * first one during the first chunk of its read (hio_spool_msg_read()) */
 static hio_spool_id add_long(void)
 {
 	uint8_t frame[64] = {0};
@@ -430,7 +430,7 @@ static hio_spool_id add_long(void)
 
 /* ---- Pages: the identifier hook of the fake spool ---- */
 
-/* Fails the first m_hook_fails load_cb calls of m_hook_id with m_hook_err */
+/* Fails the first m_hook_fails opens of m_hook_id with m_hook_err */
 static hio_spool_id m_hook_id;
 static int m_hook_fails;
 static int m_hook_err;
@@ -463,7 +463,7 @@ static int page_id_hook(enum fake_spool_fn fn, hio_spool_id id)
 		return m_hook_lists == m_hook_list_fail ? m_hook_err : 0;
 	}
 
-	if (fn == FAKE_SPOOL_LOAD_CB && id == m_hook_id && m_hook_fails > 0) {
+	if (fn == FAKE_SPOOL_OPEN && id == m_hook_id && m_hook_fails > 0) {
 		m_hook_fails--;
 
 		return m_hook_err;
@@ -637,7 +637,7 @@ ZTEST(hio_cloud_spool_export, test_read_empty_enoent)
 	zassert_equal(read_line(NULL, &id), -ENOENT);
 	zassert_equal(pop_line(&id), -ENOENT);
 	zassert_equal(m_out.calls, 0);
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LOAD_CB], 0);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 0);
 }
 
 ZTEST(hio_cloud_spool_export, test_pop_deletes_after_output)
@@ -847,13 +847,13 @@ ZTEST(hio_cloud_spool_export, test_pop_unreadable_head_id_set)
 	hio_spool_id id1 = add_vec();
 	hio_spool_id id = 0;
 
-	fake_spool_fail_next(FAKE_SPOOL_LOAD_CB, -EIO);
+	fake_spool_fail_next(FAKE_SPOOL_MSG_READ, -EIO);
 	zassert_equal(pop_line(&id), -EIO);
 	zassert_true(hio_cloud_spool_msg_err(-EIO));
 	zassert_equal(id, id1);
 
 	id = 0;
-	fake_spool_fail_next(FAKE_SPOOL_GET_STORED_AT, -EIO);
+	fake_spool_fail_next(FAKE_SPOOL_OPEN, -EIO);
 	zassert_equal(read_line(NULL, &id), -EIO);
 	zassert_equal(id, id1);
 
@@ -861,13 +861,13 @@ ZTEST(hio_cloud_spool_export, test_pop_unreadable_head_id_set)
 	zassert_true(fake_spool_has(id1));
 }
 
-/* L2: -ENODATA from elsewhere than the load of the message is no empty message */
+/* L2: -ENODATA from elsewhere than the read of the message is no empty message */
 ZTEST(hio_cloud_spool_export, test_enodata_outside_load_keeps_item)
 {
 	hio_spool_id id1 = add_vec();
 	hio_spool_id id = 0;
 
-	fake_spool_fail_next(FAKE_SPOOL_GET_STORED_AT, -ENODATA);
+	fake_spool_fail_next(FAKE_SPOOL_OPEN, -ENODATA);
 	zassert_equal(pop_line(&id), -ENODATA);
 	zassert_equal(id, id1);
 
@@ -878,22 +878,31 @@ ZTEST(hio_cloud_spool_export, test_enodata_outside_load_keeps_item)
 /* -ENODATA of the line callback is its error, not an empty message */
 ZTEST(hio_cloud_spool_export, test_cb_enodata_keeps_item)
 {
-	hio_spool_id id1 = add_vec();
-	hio_spool_id id = 0;
+	/* The first piece after the read of the message, and during it */
+	hio_spool_id (*const adds[])(void) = {add_vec, add_long};
 
-	m_out.fail_at = 1;
-	m_out.fail_ret = -ENODATA;
-	zassert_equal(pop_line(&id), -ENODATA);
-	zassert_equal(id, id1);
+	for (int i = 0; i < ARRAY_SIZE(adds); i++) {
+		fake_spool_reset();
+		g_fake_spool.size = 10;
+		out_reset();
 
-	out_reset();
-	m_out.fail_at = 1;
-	m_out.fail_ret = -ENODATA;
-	zassert_equal(read_line(NULL, &id), -ENODATA);
-	zassert_equal(id, id1);
+		hio_spool_id id1 = adds[i]();
+		hio_spool_id id = 0;
 
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_DELETE], 0);
-	zassert_true(fake_spool_has(id1));
+		m_out.fail_at = 1;
+		m_out.fail_ret = -ENODATA;
+		zassert_equal(pop_line(&id), -ENODATA, "message %d", i);
+		zassert_equal(id, id1);
+
+		out_reset();
+		m_out.fail_at = 1;
+		m_out.fail_ret = -ENODATA;
+		zassert_equal(read_line(NULL, &id), -ENODATA, "message %d", i);
+		zassert_equal(id, id1);
+
+		zassert_equal(g_fake_spool.calls[FAKE_SPOOL_DELETE], 0, "message %d", i);
+		zassert_true(fake_spool_has(id1), "message %d", i);
+	}
 }
 
 /* BM6: an empty message that cannot be deleted stops pop with its error, and
@@ -910,7 +919,8 @@ ZTEST(hio_cloud_spool_export, test_export_empty_item_delete_error)
 	zassert_equal(id, empty);
 	zassert_equal(m_out.calls, 0);
 	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_DELETE], 1);
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LOAD_CB], 1);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 1);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_MSG_READ], 1);
 	zassert_equal(fake_spool_stored(), 2);
 
 	fake_spool_fail_next(FAKE_SPOOL_DELETE, -EIO);
@@ -920,8 +930,9 @@ ZTEST(hio_cloud_spool_export, test_export_empty_item_delete_error)
 	zassert_equal(id, id2);
 	zassert_str_equal(m_out.buf, VEC_LINE);
 	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_DELETE], 2);
-	/* The empty message once, the line in two reads */
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LOAD_CB], 4);
+	/* The empty message once, the line in two reads of one open */
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 3);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_MSG_READ], 4);
 	zassert_true(fake_spool_has(empty));
 	zassert_equal(fake_spool_stored(), 2);
 }
@@ -1390,7 +1401,7 @@ ZTEST(hio_cloud_spool_export, test_page_empty_and_after_max)
 
 	zassert_ok(page_run(&id, INT_MAX));
 	zassert_equal(m_page.ends, 0);
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LOAD_CB], 0);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 0);
 }
 
 ZTEST(hio_cloud_spool_export, test_page_bad_messages_continue)
@@ -1432,7 +1443,7 @@ ZTEST(hio_cloud_spool_export, test_page_efault_retried)
 	m_hook_id = id2;
 	m_hook_err = -EFAULT;
 
-	/* One bad read of the flash */
+	/* One bad read of the flash: id2 opened again */
 	m_hook_fails = 1;
 
 	zassert_ok(page_run(NULL, INT_MAX));
@@ -1440,6 +1451,7 @@ ZTEST(hio_cloud_spool_export, test_page_efault_retried)
 	assert_page_line(0, id1);
 	assert_page_line(1, id2);
 	assert_page_line(2, id3);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 4);
 
 	/* Corrupt: the retry fails too */
 	page_reset(&m_page);
@@ -1451,7 +1463,40 @@ ZTEST(hio_cloud_spool_export, test_page_efault_retried)
 	assert_page_marker(1, id2, -EFAULT);
 	assert_page_line(2, id3);
 	zassert_equal(m_hook_fails, 0);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 8);
 	zassert_true(fake_spool_has(id2));
+}
+
+/* One open per message, which its line reads twice: a page, read and pop */
+ZTEST(hio_cloud_spool_export, test_export_one_open_per_message)
+{
+	hio_spool_id ids[3];
+	hio_spool_id id = 0;
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_vec();
+	}
+
+	zassert_ok(page_run(NULL, INT_MAX));
+	zassert_equal(m_page.ends, 3);
+	assert_page_line(2, ids[2]);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 3);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_MSG_READ], 6);
+
+	zassert_ok(read_line(NULL, &id));
+	zassert_equal(id, ids[0]);
+	zassert_str_equal(m_out.buf, VEC_LINE);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 4);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_MSG_READ], 8);
+
+	out_reset();
+	zassert_ok(pop_line(&id));
+	zassert_equal(id, ids[0]);
+	zassert_str_equal(m_out.buf, VEC_LINE);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 5);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_MSG_READ], 10);
+
+	zassert_false(fake_spool_has(ids[0]));
 }
 
 ZTEST(hio_cloud_spool_export, test_page_marker_counts)
@@ -1512,11 +1557,11 @@ ZTEST(hio_cloud_spool_export, test_page_vanished_silent)
 	assert_page_line(1, id3);
 	zassert_false(fake_spool_has(id2));
 
-	/* Gone at the lookup of its time */
+	/* Gone at its open */
 	hio_spool_id id4 = add_vec();
 
 	page_reset(&m_page);
-	m_end_fail_fn = FAKE_SPOOL_GET_STORED_AT;
+	m_end_fail_fn = FAKE_SPOOL_OPEN;
 	m_end_fail_err = -ENOENT;
 	m_page.first_end = fail_next_first_end;
 
@@ -1549,7 +1594,7 @@ ZTEST(hio_cloud_spool_export, test_page_list_error_after_skipped_batch)
 
 	zassert_equal(page_run(NULL, INT_MAX), -EIO);
 	zassert_equal(m_page.ends, 0);
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LOAD_CB], 0);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 0);
 }
 
 ZTEST(hio_cloud_spool_export, test_page_fatal_first)
@@ -1563,6 +1608,20 @@ ZTEST(hio_cloud_spool_export, test_page_fatal_first)
 	g_stub_serial_number = VEC_SN;
 	g_stub_claim_token = "(unset)";
 	zassert_equal(page_run(NULL, INT_MAX), -EACCES);
+	zassert_equal(m_page.ends, 0);
+	zassert_equal(m_page.line.len, 0);
+}
+
+/* A message gone since the listing is skipped before the serial number and
+ * the claim token are read: no error of the device */
+ZTEST(hio_cloud_spool_export, test_page_gone_before_device_error)
+{
+	add_vec();
+
+	g_stub_serial_number = 0;
+	g_stub_claim_token = "(unset)";
+	fake_spool_fail_next(FAKE_SPOOL_OPEN, -ENOENT);
+	zassert_ok(page_run(NULL, INT_MAX));
 	zassert_equal(m_page.ends, 0);
 	zassert_equal(m_page.line.len, 0);
 }
@@ -1592,7 +1651,7 @@ ZTEST(hio_cloud_spool_export, test_page_fatal_mid_page)
 
 	for (int i = 0; i < ARRAY_SIZE(errs); i++) {
 		page_reset(&m_page);
-		m_end_fail_fn = FAKE_SPOOL_LOAD_CB;
+		m_end_fail_fn = FAKE_SPOOL_MSG_READ;
 		m_end_fail_err = errs[i];
 		m_page.first_end = fail_next_first_end;
 
@@ -1636,7 +1695,7 @@ ZTEST(hio_cloud_spool_export, test_page_end_cb_error_stops)
 	zassert_equal(page_run(NULL, INT_MAX), -EPIPE);
 	zassert_equal(m_page.ends, 1);
 	assert_page_line(0, id1);
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_GET_STORED_AT], 1);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 1);
 }
 
 ZTEST(hio_cloud_spool_export, test_page_time_limit)
@@ -1707,7 +1766,7 @@ ZTEST(hio_cloud_spool_export, test_page_lock_timeout_first)
 
 	zassert_equal(page_run(NULL, INT_MAX), -EAGAIN);
 	zassert_equal(m_page.ends, 0);
-	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LOAD_CB], 0);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 0);
 
 	hold_spool_lock_end();
 }
@@ -1896,7 +1955,7 @@ ZTEST(hio_cloud_spool_export, test_page_all_skipped_empty)
 	set_sent(NULL);
 	m_hook_lists = 0;
 	g_fake_spool.calls[FAKE_SPOOL_LIST_AFTER] = 0;
-	fake_spool_fail_next(FAKE_SPOOL_GET_STORED_AT, -ENOENT);
+	fake_spool_fail_next(FAKE_SPOOL_OPEN, -ENOENT);
 
 	zassert_ok(page_run(NULL, INT_MAX));
 	zassert_equal(m_page.ends, 0);
@@ -2050,11 +2109,11 @@ ZTEST(hio_cloud_spool_export, test_page_clock_not_restarted_by_relist)
 	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LIST_AFTER], 2);
 }
 
-/* At the load of m_hook_id, with the spool lock held by the page: helper 1
+/* At the open of m_hook_id, with the spool lock held by the page: helper 1
  * starts to wait for the lock, which it gets when the page releases it */
-static int hold_lock_after_load_hook(enum fake_spool_fn fn, hio_spool_id id)
+static int hold_lock_at_open_hook(enum fake_spool_fn fn, hio_spool_id id)
 {
-	if (fn == FAKE_SPOOL_LOAD_CB && id == m_hook_id && !m_holding) {
+	if (fn == FAKE_SPOOL_OPEN && id == m_hook_id && !m_holding) {
 		m_hold_wait = K_SECONDS(1);
 		m_holding = true;
 		helper_start(1, hold_spool_lock, NULL);
@@ -2072,7 +2131,7 @@ ZTEST(hio_cloud_spool_export, test_page_lock_timeout_after_skip)
 	add_vec();
 	set_inflight(&empty);
 
-	g_fake_spool.id_hook = hold_lock_after_load_hook;
+	g_fake_spool.id_hook = hold_lock_at_open_hook;
 	m_hook_id = empty;
 
 	zassert_equal(page_run_ex(&m_page, NULL, INT_MAX, K_MSEC(100), K_NO_WAIT), -EAGAIN);
@@ -2089,7 +2148,7 @@ ZTEST(hio_cloud_spool_export, test_page_lock_wait_after_skip_full_timeout)
 
 	set_inflight(&empty);
 
-	g_fake_spool.id_hook = hold_lock_after_load_hook;
+	g_fake_spool.id_hook = hold_lock_at_open_hook;
 	m_hook_id = empty;
 	m_hold_time = K_MSEC(50);
 
@@ -2119,7 +2178,7 @@ ZTEST(hio_cloud_spool_export, test_page_end_cb_positive_continues)
 	assert_page_line(1, id2);
 }
 
-/* A load that fails after part of the line went out ends the page with its
+/* A read that fails after part of the line went out ends the page with its
  * error: neither the retry of -EFAULT nor the silent skip of -ENOENT */
 ZTEST(hio_cloud_spool_export, test_page_error_after_output_fatal)
 {
@@ -2136,7 +2195,7 @@ ZTEST(hio_cloud_spool_export, test_page_error_after_output_fatal)
 		add_vec();
 
 		/* The second read of id2, after the two of id1 */
-		g_fake_spool.late_load = 4;
+		g_fake_spool.late_read = 4;
 		g_fake_spool.late_err = errs[i];
 
 		zassert_equal(page_run(NULL, INT_MAX), errs[i]);
@@ -2144,7 +2203,7 @@ ZTEST(hio_cloud_spool_export, test_page_error_after_output_fatal)
 		assert_page_line(0, id1);
 		zassert_equal(m_page.id, id2, "error %d", errs[i]);
 		zassert_true(m_page.line.len > 0, "error %d", errs[i]);
-		zassert_equal(g_fake_spool.calls[FAKE_SPOOL_LOAD_CB], 4, "error %d", errs[i]);
+		zassert_equal(g_fake_spool.calls[FAKE_SPOOL_MSG_READ], 4, "error %d", errs[i]);
 		zassert_true(fake_spool_has(id2));
 	}
 }

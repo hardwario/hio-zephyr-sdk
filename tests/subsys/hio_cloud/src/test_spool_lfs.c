@@ -402,6 +402,34 @@ ZTEST(hio_cloud_spool_lfs, test_clear_keeps_inflight_item)
 
 /* ---- The export over the real library (M2) ---- */
 
+/* Opens and stats of files, counted from fs_counts_reset() */
+static int m_fs_opens;
+static int m_fs_stats;
+
+int __real_fs_open(struct fs_file_t *zfp, const char *file_name, fs_mode_t flags);
+
+int __wrap_fs_open(struct fs_file_t *zfp, const char *file_name, fs_mode_t flags)
+{
+	m_fs_opens++;
+
+	return __real_fs_open(zfp, file_name, flags);
+}
+
+int __real_fs_stat(const char *path, struct fs_dirent *entry);
+
+int __wrap_fs_stat(const char *path, struct fs_dirent *entry)
+{
+	m_fs_stats++;
+
+	return __real_fs_stat(path, entry);
+}
+
+static void fs_counts_reset(void)
+{
+	m_fs_opens = 0;
+	m_fs_stats = 0;
+}
+
 /* The frame of the test message @p i of hio_cloud_spool_fake() */
 static void fake_frame(uint8_t frame[HDR_LEN + 16], int i)
 {
@@ -507,7 +535,11 @@ ZTEST(hio_cloud_spool_lfs, test_empty_file_deleted_on_the_way)
 	reboot();
 	zassert_equal(count_files(NULL), 2);
 
+	/* One open of each file */
+	fs_counts_reset();
 	zassert_ok(read_line(NULL, &id, &line));
+	zassert_equal(m_fs_opens, 2);
+	zassert_equal(m_fs_stats, 0);
 	zassert_equal(id, valid);
 	assert_fake_line(&line, 0, valid);
 	zassert_equal(count_files(NULL), 1);
@@ -830,4 +862,36 @@ ZTEST(hio_cloud_spool_lfs, test_lfs_page_reuse_needs_new_id_above_listing)
 
 	zassert_ok(lfs_page_ex(&ids[0], INT_MAX, K_NO_WAIT));
 	assert_lfs_page(&id, 0, 1);
+}
+
+/* The export opens the file of each message once and stats none */
+ZTEST(hio_cloud_spool_lfs, test_lfs_export_one_lookup)
+{
+	struct out line;
+	hio_spool_id ids[10];
+	hio_spool_id id = 0;
+
+	zassert_ok(hio_cloud_spool_fake(ARRAY_SIZE(ids), K_SECONDS(10)));
+	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
+
+	fs_counts_reset();
+	zassert_ok(lfs_page(NULL, INT_MAX));
+	assert_lfs_page(ids, 0, ARRAY_SIZE(ids));
+	zassert_equal(m_fs_opens, ARRAY_SIZE(ids));
+	zassert_equal(m_fs_stats, 0);
+
+	fs_counts_reset();
+	zassert_ok(read_line(NULL, &id, &line));
+	zassert_equal(id, ids[0]);
+	assert_fake_line(&line, 0, ids[0]);
+	zassert_equal(m_fs_opens, 1);
+	zassert_equal(m_fs_stats, 0);
+
+	fs_counts_reset();
+	zassert_ok(pop_line(&id, &line));
+	zassert_equal(id, ids[0]);
+	assert_fake_line(&line, 0, ids[0]);
+	zassert_equal(m_fs_opens, 1);
+	zassert_equal(m_fs_stats, 0);
+	zassert_equal(count_files(NULL), ARRAY_SIZE(ids) - 1);
 }

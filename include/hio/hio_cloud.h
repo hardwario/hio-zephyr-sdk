@@ -635,7 +635,7 @@ void hio_cloud_cbor_put_key_ts(zcbor_state_t *zs, uint32_t key, int64_t ts);
  * are read at each call (hio_info).
  *
  * The spool calls run in the calling thread: hio_cloud_spool_read() and
- * hio_cloud_spool_pop() read the message with hio_spool_load_cb(), which needs
+ * hio_cloud_spool_pop() read the message with hio_spool_open_msg(), which needs
  * about the stack of hio_spool_load() (see hio_spool.h), plus a few hundred
  * bytes for the line (its hash and hex buffer) and the frame of the line
  * callback; hio_cloud_spool_delete() and hio_cloud_spool_clear() need the

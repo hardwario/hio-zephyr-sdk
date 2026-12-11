@@ -353,6 +353,10 @@ struct export_ctx {
 	hio_cloud_spool_line_cb cb;
 	void *user_data;
 	hio_spool_id *id_out;
+	/* The message open in export_msg() */
+	struct hio_spool_msg *msg;
+	/* The library opened the message (export_msg() ran) */
+	bool opened;
 	/* The library found the message empty (it delivered no data) */
 	bool empty;
 };
@@ -373,12 +377,12 @@ static int export_chunk_cb(const void *data, size_t len, void *user_data)
 	return chunk->cb(data, len, chunk->cb_data);
 }
 
-/* Source of hio_cloud_spool_render(): the stored message */
+/* Source of hio_cloud_spool_render(): the stored message, open */
 static int export_src(void *ctx, hio_spool_chunk_cb cb, void *cb_data)
 {
 	struct export_ctx *x = ctx;
 	struct export_chunk chunk = {.cb = cb, .cb_data = cb_data};
-	int ret = hio_spool_load_cb(x->id, export_chunk_cb, &chunk);
+	int ret = hio_spool_msg_read(x->msg, export_chunk_cb, &chunk);
 
 	/* After data, -ENODATA is an error of a callback */
 	if (ret == -ENODATA && !chunk.data) {
@@ -398,28 +402,19 @@ static int export_line_cb(const char *hex, void *user_data)
 	return x->cb(hex, x->user_data);
 }
 
-/* Writes out the export line of the stored message x->id; the spool lock must
- * be held. The claim token stays on the stack of this call. */
-static int export_line(struct export_ctx *x)
+/* Callback of hio_spool_open_msg() in export_line(): writes out the line of
+ * the open message, under the library mutex. The claim token stays on the
+ * stack of this call. */
+static int export_msg(struct hio_spool_msg *msg, int64_t stored_at, void *user_data)
 {
+	struct export_ctx *x = user_data;
 	uint8_t token[LINE_TOKEN_LEN];
 	const char *token_str;
-	int64_t stored_at;
 	uint32_t sn;
 	int ret;
 
-	x->empty = false;
-
-	ret = hio_spool_get_stored_at(x->id, &stored_at);
-	if (ret == -ENOENT) {
-		/* Deleted meanwhile, e.g. by the drain alongside a page */
-		LOG_DBG("Message %llu gone", (unsigned long long)x->id);
-		return ret;
-	} else if (ret) {
-		LOG_ERR("Call `hio_spool_get_stored_at` of message %llu failed: %d",
-			(unsigned long long)x->id, ret);
-		return ret;
-	}
+	x->opened = true;
+	x->msg = msg;
 
 	/* An error also for the serial number 0, or with the PIB not loaded */
 	ret = hio_info_get_serial_number_uint32(&sn);
@@ -437,6 +432,36 @@ static int export_line(struct export_ctx *x)
 	}
 
 	return hio_cloud_spool_render(sn, token, stored_at, export_src, x, export_line_cb, x);
+}
+
+/* Logs the error of the open of message @p id in export_line(); out of line,
+ * so that its frame is not under the line */
+static __noinline void log_open_error(hio_spool_id id, int err)
+{
+	if (err == -ENOENT) {
+		/* Deleted meanwhile, e.g. by the drain alongside a page */
+		LOG_DBG("Message %llu gone", (unsigned long long)id);
+	} else {
+		LOG_ERR("Call `hio_spool_open_msg` of message %llu failed: %d",
+			(unsigned long long)id, err);
+	}
+}
+
+/* Writes out the export line of the stored message x->id, which is looked up
+ * once for both reads of the line; the spool lock must be held */
+static int export_line(struct export_ctx *x)
+{
+	int ret;
+
+	x->opened = false;
+	x->empty = false;
+
+	ret = hio_spool_open_msg(x->id, export_msg, x);
+	if (ret && !x->opened) {
+		log_open_error(x->id, ret);
+	}
+
+	return ret;
 }
 
 /* Deletes the empty message @p id, which can be neither sent nor exported

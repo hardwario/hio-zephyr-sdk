@@ -35,10 +35,11 @@ extern "C" {
  * commands (the ATCI thread, the thread of a shell backend), which make the
  * spool calls in that thread. The deepest one is hio_spool_save() of `fake`,
  * about 3.6 KiB (static worst case, see hio_spool.h); the export (read, pop,
- * hio_cloud_spool_read_page()) needs hio_spool_load() (about 3.1 KiB) plus
- * its line (hash, hex buffer, the line callback and the output of the ATCI or
- * the shell). The rest, about 0.4 KiB, is for the frames of the command and
- * of the ATCI or shell core; the identifiers of a page are static. */
+ * hio_cloud_spool_read_page()) needs hio_spool_open_msg() (about 2.9 KiB) and
+ * 0.3 KiB of its own frames; its line, in the callback of the open (hash, hex
+ * buffer, the line callback and the output of the ATCI or the shell), needs
+ * less. The rest, about 0.4 KiB, is for the frames of the command and of the
+ * ATCI or shell core; the identifiers of a page are static. */
 #define HIO_CLOUD_SPOOL_CMD_STACK_SIZE 4096
 
 /* Largest number of test messages of hio_cloud_spool_fake() */
@@ -137,7 +138,7 @@ bool hio_cloud_spool_get_sent(hio_spool_id *id);
 /* Source of a stored frame (UL_UPLOAD_DATA, decoder hash, CBOR) for
  * hio_cloud_spool_render(): passes the whole frame to @p cb in chunks, in
  * order, and returns 0, or stops at the first negative value of @p cb and
- * returns it, or returns its own negative error. hio_spool_load_cb() fits. */
+ * returns it, or returns its own negative error. hio_spool_msg_read() fits. */
 typedef int (*hio_cloud_spool_src)(void *ctx, hio_spool_chunk_cb cb, void *cb_data);
 
 /* Renders the frame of @p src as an export line: version 0x01, @p sn and

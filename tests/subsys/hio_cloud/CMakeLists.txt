@@ -119,8 +119,13 @@ if(TEST_SPOOL)
 	${HIO_SPOOL_DIR}/hio_spool_littlefs.c
 	src/test_spool_lfs.c
     )
-    # Counts the listings of the pages, see src/test_spool_lfs.c
-    target_link_options(app PUBLIC -Wl,--wrap=hio_spool_list_after)
+    # Counts the listings of the pages and the opens and stats of files by
+    # the export, see src/test_spool_lfs.c
+    target_link_options(app PUBLIC
+	-Wl,--wrap=hio_spool_list_after
+	-Wl,--wrap=fs_open
+	-Wl,--wrap=fs_stat
+    )
   else()
     target_sources(app PRIVATE
 	src/fake_spool.c

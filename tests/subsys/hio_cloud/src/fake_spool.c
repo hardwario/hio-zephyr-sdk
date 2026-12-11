@@ -42,11 +42,11 @@ static int m_fail[FAKE_SPOOL_FN_COUNT];
 static const char m_log_letter[FAKE_SPOOL_FN_COUNT] = {
 	[FAKE_SPOOL_SAVE] = 'S',          [FAKE_SPOOL_PEEK] = 'P',
 	[FAKE_SPOOL_READ_AFTER] = 'R',    [FAKE_SPOOL_LIST_AFTER] = 'A',
-	[FAKE_SPOOL_LOAD] = 'L',
-	[FAKE_SPOOL_LOAD_CB] = 'B',       [FAKE_SPOOL_POP] = 'O',
+	[FAKE_SPOOL_LOAD] = 'L',          [FAKE_SPOOL_OPEN] = 'U',
+	[FAKE_SPOOL_MSG_READ] = 'M',      [FAKE_SPOOL_POP] = 'O',
 	[FAKE_SPOOL_DELETE] = 'D',        [FAKE_SPOOL_COUNT] = 'N',
 	[FAKE_SPOOL_CLEAR] = 'C',         [FAKE_SPOOL_CLEAR_KEEP] = 'K',
-	[FAKE_SPOOL_GET_STORED_AT] = 'T', [FAKE_SPOOL_PRELOAD] = 'I',
+	[FAKE_SPOOL_PRELOAD] = 'I',
 };
 
 void fake_spool_reset(void)
@@ -437,13 +437,25 @@ int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
 	return ret;
 }
 
-int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
+struct hio_spool_msg {
+	const struct slot *s;
+};
+
+/* The message of the callback of hio_spool_open_msg() that runs, NULL when
+ * none does; the lock is held */
+static struct hio_spool_msg *m_msg;
+
+int hio_spool_open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data)
 {
-	int err = id_hook(FAKE_SPOOL_LOAD_CB, id);
+	int err = id_hook(FAKE_SPOOL_OPEN, id);
+
+	if (!cb) {
+		return -EINVAL;
+	}
 
 	k_mutex_lock(&m_lock, K_FOREVER);
 
-	int ret = enter(FAKE_SPOOL_LOAD_CB);
+	int ret = enter(FAKE_SPOOL_OPEN);
 
 	if (!ret) {
 		ret = err;
@@ -454,6 +466,37 @@ int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
 	if (!ret && !s) {
 		ret = -ENOENT;
 	}
+
+	/* The callback runs with the lock held, as in the library */
+	if (!ret) {
+		struct hio_spool_msg msg = {.s = s};
+
+		m_msg = &msg;
+		ret = cb(&msg, s->msg.stored_at, user_data);
+		m_msg = NULL;
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_msg_read(struct hio_spool_msg *msg, hio_spool_chunk_cb cb, void *user_data)
+{
+	if (!msg || !cb) {
+		return -EINVAL;
+	}
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	/* Only the message of the callback that runs, as in the library */
+	if (msg != m_msg) {
+		k_mutex_unlock(&m_lock);
+		return -EINVAL;
+	}
+
+	const struct slot *s = msg->s;
+	int ret = enter(FAKE_SPOOL_MSG_READ);
 
 	if (!ret) {
 		ret = check_readable(s);
@@ -467,7 +510,7 @@ int hio_spool_load_cb(hio_spool_id id, hio_spool_chunk_cb cb, void *user_data)
 		}
 
 		/* E.g. a bad read of the flash in the middle of a message */
-		if (!ret && g_fake_spool.calls[FAKE_SPOOL_LOAD_CB] == g_fake_spool.late_load) {
+		if (!ret && g_fake_spool.calls[FAKE_SPOOL_MSG_READ] == g_fake_spool.late_read) {
 			ret = g_fake_spool.late_err;
 		}
 	}
@@ -575,27 +618,6 @@ int hio_spool_clear_keep(const hio_spool_id *keep)
 
 	if (!ret) {
 		clear_locked(keep);
-	}
-
-	k_mutex_unlock(&m_lock);
-
-	return ret;
-}
-
-int hio_spool_get_stored_at(hio_spool_id id, int64_t *stored_at)
-{
-	k_mutex_lock(&m_lock, K_FOREVER);
-
-	int ret = enter(FAKE_SPOOL_GET_STORED_AT);
-
-	if (!ret) {
-		struct slot *s = find(id);
-
-		if (s) {
-			*stored_at = s->msg.stored_at;
-		} else {
-			ret = -ENOENT;
-		}
 	}
 
 	k_mutex_unlock(&m_lock);
