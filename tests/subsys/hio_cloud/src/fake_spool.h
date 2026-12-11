@@ -122,4 +122,9 @@ bool fake_spool_has(hio_spool_id id);
  * test_main() (src/main.c) */
 extern int g_fake_spool_preload_at_init;
 
+/* Calls of the library but hio_spool_msg_read() from the callback of
+ * hio_spool_open_msg(), which the library forbids: each fails with -EBUSY
+ * (changing nothing) and counts here. Not cleared by fake_spool_reset(). */
+extern int g_fake_spool_in_open;
+
 #endif /* TEST_HIO_CLOUD_FAKE_SPOOL_H_ */

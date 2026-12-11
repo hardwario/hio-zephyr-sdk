@@ -81,7 +81,7 @@ about 20 ms per message with 4 KiB blocks on SPI NOR flash) and the export,
 which reads the directory up to each message it reads.
 
 Stack: the spool calls run in the calling thread. `hio_spool_save()` needs
-about 3.6 KiB and `hio_spool_load()` about 3.1 KiB (see
+about 3.6 KiB and `hio_spool_load()` about 2.9 KiB (see
 [`hio_spool.h`](include/hio/hio_spool.h)), so every thread that sends data
 needs that on top of its own frames. `AT$SPOOL` runs in the ATCI thread and
 `cloud spool` in the thread of the shell backend: with the spool enabled, the

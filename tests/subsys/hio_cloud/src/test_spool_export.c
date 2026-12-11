@@ -536,6 +536,7 @@ static void before(void *fixture)
 	m_mode = g_hio_cloud_config.spool_mode;
 	g_hio_cloud_config.spool_mode = HIO_CLOUD_SPOOL_MODE_WRITE_AHEAD;
 	g_fake_spool.size = 10;
+	g_fake_spool_in_open = 0;
 	g_stub_serial_number = VEC_SN;
 	g_stub_claim_token = VEC_TOKEN;
 
@@ -595,6 +596,10 @@ static void after(void *fixture)
 	g_stub_claim_token = STUB_CLAIM_TOKEN;
 	g_stub_info_state = 0;
 	g_stub_claim_token_ret = 0;
+
+	/* No other call of the library from the callback of an open (which
+	 * bails out of the suite here) */
+	zassert_equal(g_fake_spool_in_open, 0, "spool calls in the callback of an open");
 }
 
 ZTEST_SUITE(hio_cloud_spool_export, phase_started, NULL, before, after, NULL);
@@ -1570,6 +1575,24 @@ ZTEST(hio_cloud_spool_export, test_page_vanished_silent)
 	assert_page_line(0, id1);
 	assert_page_line(1, id4);
 	zassert_true(fake_spool_has(id3));
+}
+
+/* -EFAULT of a read before any output: the message is opened again */
+ZTEST(hio_cloud_spool_export, test_page_efault_read_retried)
+{
+	hio_spool_id id1 = add_vec();
+	hio_spool_id id2 = add_vec();
+
+	m_end_fail_fn = FAKE_SPOOL_MSG_READ;
+	m_end_fail_err = -EFAULT;
+	m_page.first_end = fail_next_first_end;
+
+	zassert_ok(page_run(NULL, INT_MAX));
+	zassert_equal(m_page.ends, 2);
+	assert_page_line(0, id1);
+	assert_page_line(1, id2);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_OPEN], 3);
+	zassert_equal(g_fake_spool.calls[FAKE_SPOOL_MSG_READ], 5);
 }
 
 ZTEST(hio_cloud_spool_export, test_page_list_error_after_skipped_batch)

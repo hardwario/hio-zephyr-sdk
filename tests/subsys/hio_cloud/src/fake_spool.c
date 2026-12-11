@@ -31,13 +31,21 @@ struct slot {
 	uint8_t data[FAKE_SPOOL_SLOT_SIZE];
 };
 
+struct hio_spool_msg {
+	const struct slot *s;
+};
+
 struct fake_spool g_fake_spool;
 int g_fake_spool_preload_at_init;
+int g_fake_spool_in_open;
 
 static K_MUTEX_DEFINE(m_lock);
 static struct slot m_slots[FAKE_SPOOL_SLOTS];
 static hio_spool_id m_next_id = 1;
 static int m_fail[FAKE_SPOOL_FN_COUNT];
+/* The message of the callback of hio_spool_open_msg() that runs, NULL when
+ * none does; the lock is held */
+static struct hio_spool_msg *m_msg;
 
 static const char m_log_letter[FAKE_SPOOL_FN_COUNT] = {
 	[FAKE_SPOOL_SAVE] = 'S',          [FAKE_SPOOL_PEEK] = 'P',
@@ -66,7 +74,9 @@ void fake_spool_fail_next(enum fake_spool_fn fn, int err)
 	m_fail[fn] = err;
 }
 
-/* Counts and logs a call and takes the injected error; the lock must be held */
+/* Counts and logs a call and takes the injected error; the lock must be held.
+ * In the callback of hio_spool_open_msg(), any call but hio_spool_msg_read()
+ * fails with -EBUSY (see g_fake_spool_in_open). */
 static int enter(enum fake_spool_fn fn)
 {
 	int len = strlen(g_fake_spool.log);
@@ -79,6 +89,11 @@ static int enter(enum fake_spool_fn fn)
 	}
 
 	m_fail[fn] = 0;
+
+	if (m_msg && fn != FAKE_SPOOL_MSG_READ) {
+		g_fake_spool_in_open++;
+		return -EBUSY;
+	}
 
 	return err;
 }
@@ -436,14 +451,6 @@ int hio_spool_load(hio_spool_id id, struct hio_buf *buf)
 
 	return ret;
 }
-
-struct hio_spool_msg {
-	const struct slot *s;
-};
-
-/* The message of the callback of hio_spool_open_msg() that runs, NULL when
- * none does; the lock is held */
-static struct hio_spool_msg *m_msg;
 
 int hio_spool_open_msg(hio_spool_id id, hio_spool_open_msg_cb cb, void *user_data)
 {
