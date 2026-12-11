@@ -8,7 +8,8 @@
 #define TEST_HIO_CLOUD_FAKE_SPOOL_H_
 
 /* RAM fake of the hio_spool library (include/hio/hio_spool.h), with the contract
- * of the real one: oldest first, identifiers from 1 that never come back, load
+ * of the real one: oldest first, identifiers from 1 that never come back (so a
+ * new one is above every one listed, as hio_spool_list_after() promises), load
  * appends to the buffer, -ENOSPC at size 0, -EAGAIN from save without a valid
  * RTC, drop-oldest / drop-new when full, clear_keep. Calls are serialized by a
  * mutex, as in the library, except hio_spool_get_size(). Only with TEST_SPOOL. */

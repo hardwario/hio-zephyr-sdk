@@ -43,13 +43,15 @@ extern "C" {
  *
  * The spool directory belongs to the library: it keeps the number of stored
  * messages and the oldest one in RAM, so a change made behind its back (e.g.
- * with the file system shell) shows only after a call fails on it - e.g.
- * hio_spool_peek() gives a message deleted that way until hio_spool_load() of
- * it fails with -ENOENT. After any storage error the next call reads the
- * storage again; -ENOENT that the state in RAM explains (no message counted,
- * an identifier older than the oldest message, e.g. one a save dropped, or one
- * of the last 4 messages deleted out of order through the library) and an
- * error of the hio_spool_load_cb() callback are none.
+ * with the file system shell) shows only after a call fails on it, or a walk
+ * finds what the state in RAM does not explain (such as a listing that reaches
+ * a file with a higher identifier) - e.g. hio_spool_peek() gives a message
+ * deleted that way until hio_spool_load() of it fails with -ENOENT. After any
+ * storage error the next call reads the storage again; -ENOENT that the state
+ * in RAM explains (no message counted, an identifier older than the oldest
+ * message, e.g. one a save dropped, or one of the last 4 messages deleted out
+ * of order through the library) and an error of the hio_spool_load_cb()
+ * callback are none.
  *
  * Stack of the calling thread (static worst case of the call graph on an
  * nRF9151 build with LittleFS on SPI NOR flash, LittleFS compaction and the
@@ -64,9 +66,11 @@ extern "C" {
  *
  * Identifiers grow with every save, so the oldest message has the lowest one
  * (LittleFS backend: UTC time of the save in milliseconds, kept monotonic when
- * the clock steps back). An identifier does not come back after its message
- * is deleted, except after a reboot with the spool empty and the clock at or
- * before the time of that save.
+ * the clock steps back): a new message gets an identifier above every one
+ * stored or listed (hio_spool_list_after()) since the boot, also after a
+ * clear. Such an identifier does not come back; one from before the boot may,
+ * when its message was gone before the spool read its state (deleted, or
+ * cleared after the boot) and the clock is at or before the time of that save.
  */
 typedef uint64_t hio_spool_id;
 
@@ -132,9 +136,9 @@ int hio_spool_peek(hio_spool_id *id);
  *
  * When the cached state is valid, an @p after at or past the newest known
  * identifier (or an empty spool) answers -ENOENT from RAM without touching
- * the storage. A change behind the spool (e.g. a file with a higher
- * identifier added by the fs shell) shows only after an error invalidates
- * the cache.
+ * the storage. A file with a higher identifier added behind the spool (e.g.
+ * by the fs shell) shows only after an error invalidates the cache, or after a
+ * call with a lower bound finds it (which invalidates the cache too).
  *
  * @retval 0 on success.
  * @retval -ENOENT no message newer than @p after.
@@ -153,6 +157,11 @@ int hio_spool_read_after(hio_spool_id after, hio_spool_id *id);
  *
  * A message listed may be gone before the caller gets to it (e.g. sent and
  * deleted): its hio_spool_load() gives -ENOENT.
+ *
+ * Listed identifiers bound the new ones (see hio_spool_id), so the caller may
+ * go on with them later: the messages after @p after up to the last one
+ * listed are those listed, less the ones deleted since (a file added behind
+ * the spool aside).
  *
  * @param after Bound, NULL for none; may point into @p ids (e.g. the last
  *              identifier of the previous call).

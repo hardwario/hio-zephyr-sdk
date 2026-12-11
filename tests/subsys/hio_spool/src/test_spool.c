@@ -1015,6 +1015,96 @@ ZTEST(hio_spool, test_list_after_walk_error_invalidates)
 	zassert_equal(count_scans(3), 1);
 }
 
+/* A message saved after a listing comes after every one listed, also when the
+ * listing came before the first scan (the newest identifier unknown) and a
+ * clear and the clock set back followed: a caller may go on with what it
+ * listed */
+ZTEST(hio_spool, test_list_after_bounds_new_id)
+{
+	hio_spool_id ids[3], id;
+	int scans;
+
+	save_abc(ids);
+
+	hio_spool_test_reboot();
+	scans = m_scans;
+	assert_listed(NULL, LIST_MAX, ids, 3);
+	zassert_equal(m_scans - scans, 0, "list_after scanned");
+
+	zassert_ok(hio_spool_clear());
+
+	g_stub_rtc_ts = TS_BASE_S;
+	save("D", &id);
+	zassert_true(id > ids[2], "new %llu, listed up to %llu", (unsigned long long)id,
+		     (unsigned long long)ids[2]);
+
+	/* A listing the cache explains keeps it */
+	assert_listed(NULL, LIST_MAX, &id, 1);
+	zassert_equal(count_scans(1), 0);
+}
+
+/* As above with the last message listed deleted instead of a clear: the scan
+ * of the save finds the newest message below it */
+ZTEST(hio_spool, test_list_after_bounds_new_id_after_delete)
+{
+	hio_spool_id ids[3], id;
+
+	save_abc(ids);
+
+	hio_spool_test_reboot();
+	assert_listed(NULL, LIST_MAX, ids, 3);
+
+	zassert_ok(hio_spool_delete(ids[2]));
+
+	g_stub_rtc_ts = TS_BASE_S;
+	save("D", &id);
+	zassert_true(id > ids[2], "new %llu, listed up to %llu", (unsigned long long)id,
+		     (unsigned long long)ids[2]);
+}
+
+/* A listing above the newest identifier the spool knows: a file added behind
+ * the spool - the state is read again, and a new message comes after it */
+ZTEST(hio_spool, test_list_after_above_newest_rescans)
+{
+	hio_spool_id ids[3], id;
+
+	save_abc(ids);
+	zassert_equal(count(), 3);
+
+	create_raw_file("2026-01-01T00-00-09-000Z", "late", 4);
+
+	const hio_spool_id want[] = {ids[2], ID_BASE + 9000};
+
+	assert_listed(&ids[1], LIST_MAX, want, 2);
+	zassert_equal(count_scans(4), 1);
+
+	g_stub_rtc_ts = TS_BASE_S + 3;
+	save("D", &id);
+	zassert_equal(id, ID_BASE + 9001);
+}
+
+/* The same with no scan between the listing and the save: the bound rises at
+ * the listing, also with the cache valid */
+ZTEST(hio_spool, test_list_after_above_newest_bounds_new_id)
+{
+	hio_spool_id ids[3], id;
+
+	save_abc(ids);
+	zassert_equal(count(), 3);
+
+	create_raw_file("2026-01-01T00-00-09-000Z", "late", 4);
+
+	const hio_spool_id want[] = {ids[2], ID_BASE + 9000};
+
+	assert_listed(&ids[1], LIST_MAX, want, 2);
+
+	zassert_ok(hio_spool_clear());
+
+	g_stub_rtc_ts = TS_BASE_S;
+	save("D", &id);
+	zassert_true(id > ID_BASE + 9000, "new %llu", (unsigned long long)id);
+}
+
 ZTEST(hio_spool, test_pop_returns_oldest_and_deletes)
 {
 	hio_spool_id ids[3], id;

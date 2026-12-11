@@ -54,9 +54,9 @@ static struct {
 	bool oldest_known;
 	int count;
 	hio_spool_id oldest;
-	/* Not below any stored identifier, also after a delete of the newest
-	 * message or of all of them, and kept when the cache is invalidated -
-	 * an identifier must not come back */
+	/* Not below any stored or listed identifier, also after a delete of
+	 * the newest message or of all of them, and kept when the cache is
+	 * invalidated - an identifier must not come back */
 	hio_spool_id newest;
 } m_cache;
 
@@ -477,6 +477,14 @@ int hio_spool_list_after(const hio_spool_id *after, hio_spool_id *ids, size_t ma
 		ret = hio_spool_backend_list(after, ids, max, n);
 		if ((ret && ret != -ENOENT) || (from_oldest && !cache_take_walk(ret, ids))) {
 			cache_invalidate();
+		}
+
+		/* Above the newest identifier: listed before the first scan
+		 * (newest unknown, 0) or, with the cache valid, a file added
+		 * behind the spool */
+		if (!ret && ids[*n - 1] > m_cache.newest) {
+			cache_invalidate();
+			m_cache.newest = ids[*n - 1];
 		}
 	}
 
