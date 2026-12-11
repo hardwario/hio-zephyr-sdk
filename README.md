@@ -129,7 +129,7 @@ of them (1 or more, without it no limit) and at most 64. Go on with the
 of the spool. The page lists the messages in one walk of the storage, then
 writes them out one by one, and the sends get the spool lock in between. A
 page that goes on from an `<id>` of the last walk takes its messages from
-that walk, so a new walk comes once per 64 messages.
+that walk, so a new walk comes once per min(`<count>`, 64) messages.
 
 - The page ends 5 s after the end of its walk, or after its start when it
   does not walk (the line being written out is finished). Its first message
@@ -160,7 +160,8 @@ that walk, so a new walk comes once per 64 messages.
   lack the time for its transfer and stay stored. A deep spool is therefore
   best exported with the deletes in between (below), so that each page
   starts near the oldest message; without them, the pages that go on with
-  each other walk once per 64 messages.
+  each other walk once per min(`<count>`, 64) messages, so such a spool is
+  best read with a `<count>` of 64 or more, or without it.
 - A message deleted ahead of the export (`"delete"`, a write-ahead send)
   costs a lookup; past the few out-of-order deletes the spool library
   remembers (see `hio_spool.h`) within the rest of a walk, each further one

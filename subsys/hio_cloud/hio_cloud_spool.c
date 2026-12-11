@@ -708,8 +708,8 @@ static int read_page(const hio_spool_id *after, int count, k_timeout_t lock_time
 		i = 0;
 	}
 
-	/* From when the page has its identifiers: the end of its listing, which
-	 * can take long deep in the spool, or its start */
+	/* From the end of its first listing, which can take long deep in the
+	 * spool, or its start when it goes on with the last one */
 	end = sys_timepoint_calc(page_time);
 
 	for (;;) {
@@ -760,6 +760,11 @@ static int read_page(const hio_spool_id *after, int count, k_timeout_t lock_time
 		ret = page_list(&m_page_ids[m_page_n - 1], max);
 		if (ret) {
 			return ret;
+		}
+
+		/* The first listing of a page that went on with the last one */
+		if (!listed) {
+			end = sys_timepoint_calc(page_time);
 		}
 
 		listed = true;

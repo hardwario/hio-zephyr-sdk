@@ -2462,3 +2462,95 @@ ZTEST(hio_cloud_spool_export, test_page_reuse_relist_error)
 	assert_one_line(id6);
 	zassert_equal(lists(), 3);
 }
+
+/* A page that goes on, skips the whole rest and lists: its time runs from the
+ * end of that listing, as for a page that lists at its start */
+ZTEST(hio_cloud_spool_export, test_page_reuse_clock_from_relist)
+{
+	hio_spool_id ids[5];
+	hio_spool_id id6;
+	hio_spool_id id7;
+
+	first_page(ids, ARRAY_SIZE(ids));
+	id6 = replace_rest(ids, ARRAY_SIZE(ids));
+	id7 = add_vec();
+
+	/* A long walk at the relist */
+	g_fake_spool.id_hook = page_id_hook;
+	m_hook_list_at = 1;
+	m_hook_list_sleep = K_SECONDS(1);
+
+	page_reset(&m_page);
+	zassert_ok(page_run_ex(&m_page, &ids[0], INT_MAX, WAIT, K_MSEC(500)));
+	zassert_equal(m_page.ends, 2, "%d lines", m_page.ends);
+	assert_page_line(0, id6);
+	assert_page_line(1, id7);
+	zassert_equal(lists(), 2);
+}
+
+/* Two callers at different places: the listing for one is what the other goes
+ * on with when it holds its place; below its bound, the other lists */
+ZTEST(hio_cloud_spool_export, test_page_reuse_cursors_share_listing)
+{
+	hio_spool_id ids[6];
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_vec();
+	}
+
+	/* A: a listing of 2 after ids[0] */
+	zassert_ok(page_one(&ids[0], 2));
+	assert_one_line(ids[1]);
+	zassert_equal(lists(), 1);
+
+	/* B at the last of them: a listing after ids[2] */
+	zassert_ok(page_one(&ids[2], 2));
+	assert_one_line(ids[3]);
+	zassert_equal(lists(), 2);
+
+	/* A below that bound */
+	zassert_ok(page_one(&ids[1], INT_MAX));
+	assert_one_line(ids[2]);
+	zassert_equal(lists(), 3);
+
+	/* B and A go on with the listing of A */
+	zassert_ok(page_one(&ids[3], INT_MAX));
+	assert_one_line(ids[4]);
+	zassert_ok(page_one(&ids[2], INT_MAX));
+	assert_one_line(ids[3]);
+	zassert_equal(lists(), 3);
+}
+
+/* A page after the bound of the last listing itself goes on with its first
+ * identifier */
+ZTEST(hio_cloud_spool_export, test_page_reuse_at_bound)
+{
+	hio_spool_id ids[4];
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_vec();
+	}
+
+	zassert_ok(page_one(&ids[1], INT_MAX));
+	assert_one_line(ids[2]);
+	zassert_equal(lists(), 1);
+
+	zassert_ok(page_one(&ids[1], INT_MAX));
+	assert_one_line(ids[2]);
+	zassert_equal(lists(), 1);
+}
+
+/* The rest of the batch gone or sent and nothing after it: the page is
+ * empty, the end of the spool */
+ZTEST(hio_cloud_spool_export, test_page_reuse_relist_enoent)
+{
+	hio_spool_id ids[3];
+
+	first_page(ids, ARRAY_SIZE(ids));
+	zassert_ok(hio_cloud_spool_delete(ids[1], WAIT));
+	set_sent(&ids[2]);
+
+	zassert_ok(page_one(&ids[0], INT_MAX));
+	zassert_equal(m_page.ends, 0);
+	zassert_equal(lists(), 2);
+}

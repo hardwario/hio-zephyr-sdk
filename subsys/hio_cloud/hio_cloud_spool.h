@@ -49,8 +49,8 @@ extern "C" {
 #define HIO_CLOUD_SPOOL_PAGE_BATCH 64
 
 /* Time limit of a page of AT$SPOOL="export" and `cloud spool export`, from
- * when the page has its identifiers: the end of its first listing, or its
- * start when it goes on with those of the last one */
+ * the end of its first listing, or from its start when it lists none (it
+ * goes on with the identifiers of the last one) */
 #define HIO_CLOUD_SPOOL_EXPORT_PAGE_TIME K_SECONDS(5)
 
 /* An identifier no stored message has (LittleFS backend: UTC time of the save
@@ -215,9 +215,9 @@ typedef int (*hio_cloud_spool_end_cb)(hio_spool_id id, int err, void *user_data)
  * the rest of it; only when it skipped every message it has, it lists again
  * after the last one. Until the first message counts, every wait for a lock
  * gets the whole @p lock_timeout and there is no time limit. After it, the
- * page ends (with 0) once @p page_time passed since the page had its
- * identifiers (the end of its first listing, or its start), also while it
- * waits for the spool lock; a message being written out is not cut short.
+ * page ends (with 0) once @p page_time passed since the end of its first
+ * listing (its start when it lists none), also while it waits for the spool
+ * lock; a message being written out is not cut short.
  * Pages are serialized (the identifiers are in a static buffer): another one
  * waits at most @p lock_timeout. Do not call it from @p cb or @p end_cb: the
  * page lock is recursive, so the nested page would overwrite the identifiers
