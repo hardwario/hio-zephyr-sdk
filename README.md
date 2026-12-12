@@ -52,6 +52,7 @@ blocks of [`hio_cloud.h`](include/hio/hio_cloud.h).
 | `CONFIG_HIO_CLOUD_SPOOL_DEFAULT_MODE_WRITE_AHEAD` / `_ON_FAILURE` | write-ahead | Default of `cloud spool-mode`. |
 | `CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT` | `300` | Default of `cloud spool-send-timeout` [s]. |
 | `CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX` | `60` | Longest drain of the spool after a send [s]. |
+| `CONFIG_HIO_CLOUD_SPOOL_EXPORT_HOLD_TIMEOUT` | `600` | Inactivity timeout of an export transaction [s], 10 to 86400; see "Export transaction". |
 
 | Config item | Values | |
 |---|---|---|
@@ -101,7 +102,11 @@ build fails unless `CONFIG_HIO_ATCI_STACK_SIZE` (with `HIO_CLOUD_ATCI`) and
 | `AT$SPOOL="delete",<id>` | | Deletes the message. |
 | `AT$SPOOL="clear"` | | Deletes all messages but the one being sent. |
 | `AT$SPOOL="fake"[,<count>]` | | Stores `<count>` test messages (1 to 100, default 1); a drain sends them like any other. |
-| `AT$SPOOL=?` | `$SPOOL: ("read","export","pop","delete","clear","fake")` | |
+| `AT$SPOOL="begin"` | | Opens an export transaction, see "Export transaction". |
+| `AT$SPOOL="commit"` | | Deletes the messages exported in the transaction; URCs `@SPOOL:`. |
+| `AT$SPOOL="rollback"` | | Ends the transaction, nothing deleted. |
+| `AT$SPOOL="state"` | `$SPOOL: "<state>",<result>` | State of the transaction and the result of the last commit. |
+| `AT$SPOOL=?` | `$SPOOL: ("read","export","pop","delete","clear","fake","begin","commit","rollback","state")` | |
 
 `<id>` is decimal. With the spool empty, or nothing newer than `<id>`, the
 response is only `OK`. Only a line followed by `OK` is whole. An error is
@@ -230,6 +235,70 @@ a message the device sent. A stored message goes out with the hash of the
 decoder it was encoded with: one stored by firmware whose decoder never
 reached the cloud (e.g. flashed over USB or SWD, and no session before the
 next update) cannot be decoded there.
+
+### Export transaction
+
+A service application that reads out the whole spool (e.g. into a file on a
+PC) uses a transaction instead of the deletes one by one: nothing goes to
+the cloud from the spool while it is open, and the exported messages are
+deleted only once the application confirms that it saved them.
+
+1. `AT$SPOOL="begin"`: opens the transaction. From now on every send
+   through the spool stores its message without a transfer (the send returns
+   `HIO_CLOUD_SEND_SPOOLED`), and no drain runs. A message that cannot be
+   stored is sent directly. A message being sent at the begin may still
+   reach the cloud and be exported too (accepted).
+2. `AT$SPOOL="export",<count>[,<id>]`: the pages as above, the first one
+   from the oldest message, each next one from the `<id>` of the last line of
+   the previous one. The transaction remembers the window from the first to
+   the last exported line. A message that cannot be exported now
+   (`$SPOOL: <id>,""`) ends the window: the commit does not delete it nor
+   the messages after it. Messages stored during the transaction get newer
+   identifiers and enter the window only when a page exports them.
+3. Save the lines (e.g. write the file), then `AT$SPOOL="commit"`. Its
+   `OK` comes once the window is stored in a record in the file system
+   (`CONFIG_HIO_SPOOL_LITTLEFS_DIR` + `.mark`, by default `/lfs1/spool.mark`):
+   **from the `OK` on, the messages of the window are deleted** even
+   through a reset or power loss, so the application must keep the saved
+   lines. On an error of the commit nothing is deleted yet: the transaction
+   is open again (repeat the commit, or roll back), or, when the record
+   could not be read back, in `error` (`AT$SPOOL="state"`), where a commit
+   again deletes the window.
+4. The delete runs after the `OK` on the ATCI thread, oldest first, with
+   URCs:
+   - `@SPOOL: "deleting",<deleted>,<total>` at the start and then at most
+     every 2 s; a gap of about 60 s without one means a stuck device;
+   - `@SPOOL: "end",<deleted>` at the end; the spool sends again;
+   - `@SPOOL: "end","error",<errno>` when the delete failed: the sends stay
+     held (no duplicates), `AT$SPOOL="commit"` again finishes the delete and
+     counts only its own deletes; a restart finishes it too, and
+     `AT$SPOOL="clear"` (which deletes all messages) ends it.
+
+   The ATCI runs no command before the `end`: send none (they wait in the
+   receive buffer, which may overflow), and its log lines meanwhile are
+   dropped. On wimber the delete takes about 30 ms per message (1681
+   messages in 48 s).
+
+`AT$SPOOL="rollback"` ends an open transaction without deleting anything;
+after a commit it fails with `-1` (`-EPERM`). The transaction also ends as
+with a rollback after `CONFIG_HIO_CLOUD_SPOOL_EXPORT_HOLD_TIMEOUT` (600 s)
+without a `begin` or a page of the export (a `begin` again restarts the
+timeout), when the ATCI backend reports a disconnect (the cable detect of
+the UART backend), on `AT$SPOOL="clear"`, and at a restart: the state is in
+RAM only, and only the record of a commit survives.
+
+A restart during the delete: the cloud thread finishes it from the record
+before its first send (`@BOOT`, then `@SPOOL: "deleting"` and `"end"` again,
+counting the messages deleted after the restart); the state is `boot` until
+then.
+
+`AT$SPOOL="state"` gives `$SPOOL: "<state>",<result>`, for an application
+that lost a URC: the state `idle`, `boot`, `open`, `deleting` or `error`,
+the result the number of messages the last commit deleted or its error (0
+before any). Errors: `begin` gives `-16` (`-EBUSY`) during a commit, a
+restart or an open transaction of another ATCI instance; `commit` gives `-2`
+(`-ENOENT`) with no open transaction (e.g. after the timeout): nothing was
+deleted, export again. The transaction is AT only (no shell command).
 
 ## Supported versions
 
