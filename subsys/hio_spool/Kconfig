@@ -2,6 +2,7 @@ config HIO_SPOOL
 	bool "HIO_SPOOL"
 	depends on HIO_CONFIG && HIO_RTC
 	select HIO_BUF
+	select CRC
 	help
 	  Persistent queue of outgoing messages (one global instance), sized by
 	  the `size` item of the `spool` config module.
@@ -27,6 +28,10 @@ config HIO_SPOOL_LITTLEFS_DIR
 	string "Spool directory"
 	default "/lfs1/spool"
 	depends on HIO_SPOOL_BACKEND_LITTLEFS
+	help
+	  Path without a trailing slash (the build fails with one). The commit
+	  record (hio_spool_mark_*()) is the file of the same path with ".mark"
+	  appended, next to the directory.
 
 config HIO_SPOOL_DEFAULT_SIZE
 	int "Default maximum number of stored messages"

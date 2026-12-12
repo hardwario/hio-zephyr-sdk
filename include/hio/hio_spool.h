@@ -336,6 +336,71 @@ int hio_spool_get_stored_at(hio_spool_id id, int64_t *stored_at);
  */
 int hio_spool_preload(void);
 
+/*
+ * Commit record: one persistent record of a range of messages to delete, for
+ * a delete that must finish after a reset (the export transaction of the
+ * cloud). The record does not touch the messages, their state in RAM or the
+ * `size` item: it works also with the spool disabled, and hio_spool_clear()
+ * leaves it.
+ *
+ * LittleFS backend: the file CONFIG_HIO_SPOOL_LITTLEFS_DIR ".mark", next to the
+ * spool directory. The first call of any hio_spool_mark_*() creates it, then
+ * it is only rewritten in place at the same size (32 B with a CRC, inline in
+ * the directory metadata while the inline limit of LittleFS, by default its
+ * cache size, is at least that), so a rewrite needs no free block: call
+ * hio_spool_mark_get() at startup and hio_spool_mark_set() works also on a
+ * full file system.
+ *
+ * A set or a clear that fails, or is cut by a reset, leaves the previous
+ * record or the new one, never a mix of them: LittleFS commits the new content
+ * atomically when the file is closed (and a mix would fail the CRC and read as
+ * no record). After an error, read the record again with hio_spool_mark_get()
+ * to know which.
+ */
+
+/**
+ * @brief Store the commit record (@p from, @p to, @p count).
+ *
+ * Replaces any record. Returns only after the record is committed to the
+ * storage.
+ *
+ * @param from  First identifier of the range.
+ * @param to    Last identifier of the range (>= @p from, not 0).
+ * @param count Number of messages in the range, as the caller counts them.
+ *
+ * @retval 0 on success: the record is in the storage.
+ * @retval -EINVAL @p from > @p to, or both 0 (the empty record).
+ * @retval <0 storage error: the previous record or the new one (see above).
+ */
+int hio_spool_mark_set(hio_spool_id from, hio_spool_id to, uint32_t count);
+
+/**
+ * @brief Get the commit record.
+ *
+ * Creates the empty record when there is none in the storage (see above).
+ *
+ * @retval 0 on success.
+ * @retval -EINVAL an argument is NULL.
+ * @retval -ENOENT no record: empty (hio_spool_mark_clear()), missing (and
+ *                 created now), or not valid (short, of another format or
+ *                 version, CRC mismatch).
+ * @retval -ENODEV no file system at the path (e.g. not mounted).
+ * @retval <0 other storage error, also of the create of a missing record:
+ *            nothing known about the record.
+ */
+int hio_spool_mark_get(hio_spool_id *from, hio_spool_id *to, uint32_t *count);
+
+/**
+ * @brief Clear the commit record: rewrite it as empty (0, 0).
+ *
+ * Writes (a commit of the file system metadata) also when the record is empty
+ * already: clear only a record known to be set.
+ *
+ * @retval 0 on success.
+ * @retval <0 storage error: the previous record or the empty one (see above).
+ */
+int hio_spool_mark_clear(void);
+
 /**
  * @brief Get the configured maximum number of stored messages.
  *

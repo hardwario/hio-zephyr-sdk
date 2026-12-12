@@ -24,6 +24,8 @@
 #include <zephyr/kernel.h>
 #include <zephyr/stats/stats.h>
 #include <zephyr/storage/flash_map.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
 #include <zephyr/ztest_error_hook.h>
@@ -39,6 +41,14 @@
 
 /* A file outside the spool directory that fills the file system */
 #define FILLER_PATH "/lfs1/filler"
+
+/* Files of one block each that take the blocks it leaves free
+ * (fill_fs_blocks()) */
+#define FILLER_BLOCK_PATH "/lfs1/filler%d"
+#define FILLER_BLOCKS_MAX 4
+
+/* The commit record of the backend (hio_spool_mark_*()) */
+#define MARK_PATH DIR_SPOOL ".mark"
 
 /* Base timestamp [s]: 2026-01-01T00:00:00Z */
 #define TS_BASE_S 1767225600LL
@@ -104,6 +114,14 @@ static bool m_read_eof;
  * (test_fs_close()) */
 static int m_close_ret;
 
+/* When set, the next write to a file of the backend fails with it, writing
+ * nothing (test_fs_write()) */
+static int m_write_ret;
+
+/* When set, the next write to a file of the backend fails with it after the
+ * data reached the file (test_fs_write()) */
+static int m_write_after_ret;
+
 FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(m_lfs_data);
 
 static struct fs_mount_t m_mnt = {
@@ -164,6 +182,17 @@ static void forget_cache(void)
 	zassert_equal(hio_spool_delete(ID_MISSING), -EIO);
 }
 
+/* Delete the files of fill_fs_blocks() */
+static void unfill_fs_blocks(void)
+{
+	char path[32];
+
+	for (int i = 0; i < FILLER_BLOCKS_MAX; i++) {
+		snprintf(path, sizeof(path), FILLER_BLOCK_PATH, i);
+		(void)fs_unlink(path);
+	}
+}
+
 static void before(void *fixture)
 {
 	ARG_UNUSED(fixture);
@@ -176,11 +205,17 @@ static void before(void *fixture)
 	m_seek_ret = 0;
 	m_read_eof = false;
 	m_close_ret = 0;
+	m_write_ret = 0;
+	m_write_after_ret = 0;
 
 	remove_spool_dir();
 
+	/* Every test starts with no commit record */
+	(void)fs_unlink(MARK_PATH);
+
 	/* Left behind by a failed test that fills the file system */
 	(void)fs_unlink(FILLER_PATH);
+	unfill_fs_blocks();
 
 	/* Every test starts as after a reboot: the bound of the newest
 	 * identifier survives an invalidation, so a forgotten cache would carry
@@ -227,11 +262,24 @@ static void assert_str_content(hio_spool_id id, const char *msg)
 	assert_content(id, msg, strlen(msg));
 }
 
+/* Write `len` bytes of `data` to the file `path` (created when missing),
+ * bypassing the spool API */
+static void write_raw_path(const char *path, const void *data, size_t len)
+{
+	struct fs_file_t file;
+
+	fs_file_t_init(&file);
+	zassert_ok(fs_open(&file, path, FS_O_CREATE | FS_O_WRITE));
+	if (len) {
+		zassert_equal(fs_write(&file, data, len), len);
+	}
+	zassert_ok(fs_close(&file));
+}
+
 /* Create a file in the spool directory bypassing the spool API */
 static void create_raw_file(const char *name, const void *data, size_t len)
 {
 	char path[64];
-	struct fs_file_t file;
 	struct fs_dirent entry;
 
 	if (fs_stat(DIR_SPOOL, &entry)) {
@@ -240,12 +288,7 @@ static void create_raw_file(const char *name, const void *data, size_t len)
 
 	snprintf(path, sizeof(path), DIR_SPOOL "/%s", name);
 
-	fs_file_t_init(&file);
-	zassert_ok(fs_open(&file, path, FS_O_CREATE | FS_O_WRITE));
-	if (len) {
-		zassert_equal(fs_write(&file, data, len), len);
-	}
-	zassert_ok(fs_close(&file));
+	write_raw_path(path, data, len);
 }
 
 /* Number of all files in the spool directory, bypassing the spool API */
@@ -303,9 +346,9 @@ static int count_scans(int expected)
 }
 
 /* File operations of the backend (CMakeLists.txt routes its calls of
- * fs_open(), fs_stat(), fs_read(), fs_seek() and fs_close() here): the opens
- * and stats counted, a read, seek or close failed with m_read_ret,
- * m_seek_ret or m_close_ret */
+ * fs_open(), fs_stat(), fs_read(), fs_seek(), fs_close() and fs_write()
+ * here): the opens and stats counted, a read, seek, close or write failed
+ * with m_read_ret, m_seek_ret, m_close_ret or m_write_ret */
 static int m_opens;
 static int m_stats;
 
@@ -366,6 +409,24 @@ int test_fs_close(struct fs_file_t *zfp)
 	return ret;
 }
 
+ssize_t test_fs_write(struct fs_file_t *zfp, const void *ptr, size_t size)
+{
+	if (m_write_ret) {
+		int ret = m_write_ret;
+		m_write_ret = 0;
+		return ret;
+	}
+
+	if (m_write_after_ret) {
+		int ret = m_write_after_ret;
+		m_write_after_ret = 0;
+		(void)fs_write(zfp, ptr, size);
+		return ret;
+	}
+
+	return fs_write(zfp, ptr, size);
+}
+
 /* Failed __ASSERT()s a test expected (ztest_set_assert_valid()): counted, the
  * call goes on (CONFIG_ASSERT_TEST); an unexpected one still panics */
 static int m_asserts;
@@ -391,6 +452,8 @@ int test_fs_readdir(struct fs_dir_t *dir, struct fs_dirent *entry)
 }
 
 static uint32_t m_flash_read_calls;
+static uint32_t m_flash_erase_calls;
+static uint32_t m_flash_write_calls;
 
 static int stats_cb(struct stats_hdr *hdr, void *arg, const char *name, uint16_t off)
 {
@@ -398,6 +461,10 @@ static int stats_cb(struct stats_hdr *hdr, void *arg, const char *name, uint16_t
 
 	if (!strcmp(name, "flash_read_calls")) {
 		m_flash_read_calls = *(uint32_t *)((uint8_t *)hdr + off);
+	} else if (!strcmp(name, "flash_erase_calls")) {
+		m_flash_erase_calls = *(uint32_t *)((uint8_t *)hdr + off);
+	} else if (!strcmp(name, "flash_write_calls")) {
+		m_flash_write_calls = *(uint32_t *)((uint8_t *)hdr + off);
 	}
 
 	return 0;
@@ -412,6 +479,52 @@ static uint32_t flash_reads(void)
 	zassert_ok(stats_walk(hdr, stats_cb, NULL));
 
 	return m_flash_read_calls;
+}
+
+/* Calls of flash_erase() so far (flash simulator statistics) */
+static uint32_t flash_erases(void)
+{
+	(void)flash_reads();
+
+	return m_flash_erase_calls;
+}
+
+/* Calls of flash_write() so far (flash simulator statistics) */
+static uint32_t flash_writes(void)
+{
+	(void)flash_reads();
+
+	return m_flash_write_calls;
+}
+
+struct cut {
+	uint32_t write;
+	uint32_t len;
+};
+
+static int cut_cb(struct stats_hdr *hdr, void *arg, const char *name, uint16_t off)
+{
+	const struct cut *cut = arg;
+
+	if (!strcmp(name, "max_write_calls")) {
+		*(uint32_t *)((uint8_t *)hdr + off) = cut->write;
+	} else if (!strcmp(name, "max_len")) {
+		*(uint32_t *)((uint8_t *)hdr + off) = cut->len;
+	}
+
+	return 0;
+}
+
+/* Make the flash simulator write only the first `len` bytes (0: none) of the
+ * write that brings flash_writes() to `n` and ignore every write after it, as
+ * after a power loss (`n` 0: no cut) */
+static void flash_cut_writes(uint32_t n, uint32_t len)
+{
+	struct stats_hdr *hdr = stats_group_find("flash_sim_thresholds");
+	struct cut cut = {.write = n, .len = len};
+
+	zassert_not_null(hdr);
+	zassert_ok(stats_walk(hdr, cut_cb, &cut));
 }
 
 /* Bigger than the whole test partition - its save always fails */
@@ -3365,6 +3478,468 @@ ZTEST(hio_spool, test_msg_read_other_thread_waits)
 	zassert_equal(r.calls, 0);
 	zassert_equal(m_asserts, 1);
 	zassert_equal(count_scans(1), 0);
+}
+
+/* Commit record ---------------------------------------------------------------*/
+
+/* Size of the record file, bypassing the spool API; -1 when there is none */
+static int mark_file_size(void)
+{
+	struct fs_dirent entry;
+	int ret = fs_stat(MARK_PATH, &entry);
+
+	if (ret == -ENOENT) {
+		return -1;
+	}
+
+	zassert_ok(ret);
+	zassert_equal(entry.type, FS_DIR_ENTRY_FILE);
+
+	return entry.size;
+}
+
+/* Replace the record file with `len` bytes of `data`, bypassing the spool
+ * API */
+static void write_mark_file(const void *data, size_t len)
+{
+	(void)fs_unlink(MARK_PATH);
+	write_raw_path(MARK_PATH, data, len);
+}
+
+/* Read the record file into `buf`, bypassing the spool API; its length */
+static size_t read_mark_file(uint8_t *buf, size_t size)
+{
+	struct fs_file_t file;
+
+	fs_file_t_init(&file);
+	zassert_ok(fs_open(&file, MARK_PATH, FS_O_READ));
+	ssize_t len = fs_read(&file, buf, size);
+	zassert_true(len >= 0, "read: %d", (int)len);
+	zassert_ok(fs_close(&file));
+
+	return len;
+}
+
+static void assert_mark(hio_spool_id from, hio_spool_id to, uint32_t count)
+{
+	hio_spool_id f, t;
+	uint32_t c;
+
+	zassert_ok(hio_spool_mark_get(&f, &t, &c));
+	zassert_equal(f, from);
+	zassert_equal(t, to);
+	zassert_equal(c, count);
+}
+
+static void assert_no_mark(void)
+{
+	hio_spool_id f, t;
+	uint32_t c;
+
+	zassert_equal(hio_spool_mark_get(&f, &t, &c), -ENOENT);
+}
+
+ZTEST(hio_spool, test_mark_roundtrip)
+{
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 5000, 4));
+	assert_mark(ID_BASE + 1000, ID_BASE + 5000, 4);
+
+	/* A set replaces the record */
+	zassert_ok(hio_spool_mark_set(ID_BASE + 2000, ID_BASE + 2000, 1));
+	assert_mark(ID_BASE + 2000, ID_BASE + 2000, 1);
+
+	/* All 64 and 32 bits */
+	zassert_ok(hio_spool_mark_set(ID_MISSING - 1, UINT64_MAX, UINT32_MAX));
+	assert_mark(ID_MISSING - 1, UINT64_MAX, UINT32_MAX);
+
+	/* 0 is a start like any other */
+	zassert_ok(hio_spool_mark_set(0, ID_BASE, 0));
+	assert_mark(0, ID_BASE, 0);
+}
+
+ZTEST(hio_spool, test_mark_clear_enoent)
+{
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 5000, 4));
+	int size = mark_file_size();
+
+	zassert_ok(hio_spool_mark_clear());
+	assert_no_mark();
+
+	/* The file stays, rewritten at the same size */
+	zassert_equal(mark_file_size(), size);
+
+	/* Also without a record */
+	zassert_ok(hio_spool_mark_clear());
+	assert_no_mark();
+	zassert_equal(mark_file_size(), size);
+}
+
+ZTEST(hio_spool, test_mark_args_einval)
+{
+	hio_spool_id f, t;
+	uint32_t c;
+
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 5000, 4));
+
+	zassert_equal(hio_spool_mark_set(ID_BASE + 2, ID_BASE + 1, 1), -EINVAL);
+	zassert_equal(hio_spool_mark_set(0, 0, 1), -EINVAL);
+	assert_mark(ID_BASE + 1000, ID_BASE + 5000, 4);
+
+	zassert_equal(hio_spool_mark_get(NULL, &t, &c), -EINVAL);
+	zassert_equal(hio_spool_mark_get(&f, NULL, &c), -EINVAL);
+	zassert_equal(hio_spool_mark_get(&f, &t, NULL), -EINVAL);
+}
+
+/* The first get creates the empty record, which every later set and clear
+ * rewrites at the same size */
+ZTEST(hio_spool, test_mark_created_by_get)
+{
+	zassert_equal(mark_file_size(), -1);
+
+	assert_no_mark();
+	int size = mark_file_size();
+	zassert_true(size > 0, "no record created");
+
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 5000, 4));
+	zassert_equal(mark_file_size(), size);
+	zassert_ok(hio_spool_mark_clear());
+	zassert_equal(mark_file_size(), size);
+
+	/* A set creates a missing record too */
+	zassert_ok(fs_unlink(MARK_PATH));
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 5000, 4));
+	assert_mark(ID_BASE + 1000, ID_BASE + 5000, 4);
+	zassert_equal(mark_file_size(), size);
+}
+
+/* The record is in the storage: it survives a reboot and a remount */
+ZTEST(hio_spool, test_mark_persists)
+{
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 5000, 4));
+
+	hio_spool_test_reboot();
+	zassert_ok(fs_unmount(&m_mnt));
+	zassert_ok(fs_mount(&m_mnt));
+	assert_mark(ID_BASE + 1000, ID_BASE + 5000, 4);
+
+	zassert_ok(hio_spool_mark_clear());
+
+	hio_spool_test_reboot();
+	zassert_ok(fs_unmount(&m_mnt));
+	zassert_ok(fs_mount(&m_mnt));
+	assert_no_mark();
+}
+
+/* Recompute the CRC of a record of `len` bytes (its last 4 bytes, over all
+ * before them) */
+static void mark_recrc(uint8_t *rec, size_t len)
+{
+	sys_put_le32(crc32_ieee(rec, len - 4), &rec[len - 4]);
+}
+
+/* A record file that is short, of another format or version, with a CRC
+ * mismatch or with a range no set writes is no record; a set over it writes a
+ * whole record. Layout (hio_spool_littlefs.c): the magic at 0, the version at
+ * 4, `from` at 8, `to` at 16, `count` at 24, the CRC-32 (IEEE) of all before
+ * it last. */
+ZTEST(hio_spool, test_mark_not_valid_enoent)
+{
+	uint8_t rec[64];
+	uint8_t bad[64];
+
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 3000, 3));
+	size_t len = read_mark_file(rec, sizeof(rec));
+	zassert_equal(len, 32, "record of %u B", (unsigned int)len);
+
+	/* Short by the last byte only, of a record whose CRC ends with 0: the
+	 * read buffer starts zeroed, so a read that ignores the length would
+	 * take it for whole */
+	memcpy(bad, rec, len);
+	do {
+		sys_put_le32(sys_get_le32(&bad[24]) + 1, &bad[24]);
+		mark_recrc(bad, len);
+	} while (bad[len - 1]);
+	write_mark_file(bad, len);
+	assert_mark(ID_BASE + 1000, ID_BASE + 3000, sys_get_le32(&bad[24]));
+	write_mark_file(bad, len - 1);
+	assert_no_mark();
+
+	/* Empty (a reset during the create) */
+	write_mark_file(rec, 0);
+	assert_no_mark();
+
+	/* Another magic, with a matching CRC */
+	memcpy(bad, rec, len);
+	bad[0] ^= 0xff;
+	mark_recrc(bad, len);
+	write_mark_file(bad, len);
+	assert_no_mark();
+
+	/* Another version, with a matching CRC */
+	memcpy(bad, rec, len);
+	bad[4]++;
+	mark_recrc(bad, len);
+	write_mark_file(bad, len);
+	assert_no_mark();
+
+	/* A corrupt `count`: the CRC does not match */
+	memcpy(bad, rec, len);
+	bad[24] ^= 0x01;
+	write_mark_file(bad, len);
+	assert_no_mark();
+
+	/* `from` above `to`, with a matching CRC */
+	memcpy(bad, rec, len);
+	memcpy(&bad[8], &rec[16], 8);
+	memcpy(&bad[16], &rec[8], 8);
+	mark_recrc(bad, len);
+	write_mark_file(bad, len);
+	assert_no_mark();
+
+	/* The original bytes are a record again */
+	write_mark_file(rec, len);
+	assert_mark(ID_BASE + 1000, ID_BASE + 3000, 3);
+
+	/* A set over a short file */
+	write_mark_file(rec, 3);
+	zassert_ok(hio_spool_mark_set(ID_BASE + 2000, ID_BASE + 4000, 2));
+	assert_mark(ID_BASE + 2000, ID_BASE + 4000, 2);
+	zassert_equal(mark_file_size(), len);
+}
+
+/* The record is not a message: the spool does not list, count or clear it,
+ * and the record does not depend on the messages or the size */
+ZTEST(hio_spool, test_mark_apart_from_messages)
+{
+	hio_spool_id ids[3], id;
+
+	save_abc(ids);
+	zassert_ok(hio_spool_mark_set(ids[0], ids[2], 3));
+
+	zassert_equal(count(), 3);
+	zassert_equal(peek(), ids[0]);
+	assert_listed(NULL, LIST_MAX, ids, 3);
+	zassert_equal(hio_spool_read_after(ids[2], &id), -ENOENT);
+	zassert_equal(count_files(), 3, "the record is in the spool directory");
+
+	/* Read from the storage */
+	forget_cache();
+	zassert_equal(count(), 3);
+	assert_listed(NULL, LIST_MAX, ids, 3);
+
+	/* A clear of the messages leaves the record */
+	zassert_ok(hio_spool_clear());
+	zassert_equal(count(), 0);
+	assert_mark(ids[0], ids[2], 3);
+
+	/* A clear of the record leaves the messages */
+	save_abc(ids);
+	zassert_ok(hio_spool_mark_clear());
+	zassert_equal(count(), 3);
+	assert_listed(NULL, LIST_MAX, ids, 3);
+
+	/* With the spool disabled */
+	g_hio_spool_config.size = 0;
+	zassert_ok(hio_spool_mark_set(ids[1], ids[2], 2));
+	assert_mark(ids[1], ids[2], 2);
+}
+
+/* A set or a clear succeeds only when the record is written and closed; a
+ * failed write keeps the previous record; a failed read is no -ENOENT */
+ZTEST(hio_spool, test_mark_storage_errors)
+{
+	hio_spool_id f, t;
+	uint32_t c;
+
+	zassert_ok(hio_spool_mark_set(ID_BASE + 1000, ID_BASE + 5000, 4));
+
+	m_close_ret = -EIO;
+	zassert_equal(hio_spool_mark_set(ID_BASE + 2000, ID_BASE + 6000, 5), -EIO);
+	m_close_ret = -EIO;
+	zassert_equal(hio_spool_mark_clear(), -EIO);
+
+	/* The failed close of the test wrapper did close: the record is the
+	 * last one written */
+	zassert_ok(hio_spool_mark_set(ID_BASE + 2000, ID_BASE + 6000, 5));
+
+	m_write_ret = -EIO;
+	zassert_equal(hio_spool_mark_set(ID_BASE + 3000, ID_BASE + 7000, 6), -EIO);
+	assert_mark(ID_BASE + 2000, ID_BASE + 6000, 5);
+
+	m_write_ret = -EIO;
+	zassert_equal(hio_spool_mark_clear(), -EIO);
+	assert_mark(ID_BASE + 2000, ID_BASE + 6000, 5);
+
+	m_read_ret = -EIO;
+	zassert_equal(hio_spool_mark_get(&f, &t, &c), -EIO);
+	assert_mark(ID_BASE + 2000, ID_BASE + 6000, 5);
+
+	/* A write that fails after its data reached the file: the previous
+	 * record or the new one */
+	m_write_after_ret = -EIO;
+	zassert_equal(hio_spool_mark_set(ID_BASE + 3000, ID_BASE + 7000, 6), -EIO);
+	zassert_ok(hio_spool_mark_get(&f, &t, &c));
+	zassert_true((f == ID_BASE + 2000 && t == ID_BASE + 6000 && c == 5) ||
+			     (f == ID_BASE + 3000 && t == ID_BASE + 7000 && c == 6),
+		     "mixed record %llu..%llu (%u)", (unsigned long long)f,
+		     (unsigned long long)t, c);
+}
+
+/* Without a file system at the path, a get does not tell "no record" */
+ZTEST(hio_spool, test_mark_no_fs_not_enoent)
+{
+	hio_spool_id f, t;
+	uint32_t c;
+
+	zassert_ok(fs_unmount(&m_mnt));
+	int ret = hio_spool_mark_get(&f, &t, &c);
+	zassert_ok(fs_mount(&m_mnt));
+
+	zassert_equal(ret, -ENODEV, "get: %d", ret);
+}
+
+/* A missing record whose create fails: the error, not "no record" */
+ZTEST(hio_spool, test_mark_create_error_not_enoent)
+{
+	hio_spool_id f, t;
+	uint32_t c;
+
+	m_write_ret = -EIO;
+	zassert_equal(hio_spool_mark_get(&f, &t, &c), -EIO);
+
+	zassert_ok(fs_unlink(MARK_PATH));
+	m_close_ret = -EIO;
+	zassert_equal(hio_spool_mark_get(&f, &t, &c), -EIO);
+
+	/* Then created */
+	zassert_ok(fs_unlink(MARK_PATH));
+	assert_no_mark();
+	zassert_true(mark_file_size() > 0);
+}
+
+/* A reset during a set: the flash simulator writes only the first bytes of
+ * the k-th write of the set and ignores every one after it, as after a power
+ * loss (LittleFS goes on with a flash that no longer changes); a remount then
+ * reads the old record or the new one, never anything else. Each round cuts
+ * the set in every write it makes, every MARK_CUT_STEP bytes; the failed
+ * commits make LittleFS compact, so the cuts hit compactions too. */
+#define MARK_CUT_ROUNDS 3
+#define MARK_CUT_WRITES 16
+#define MARK_CUT_STEP   4
+#define MARK_CUT_LEN    64
+
+ZTEST(hio_spool, test_mark_set_cut)
+{
+	hio_spool_id f, t;
+	uint32_t c;
+	int olds = 0;
+	int news = 0;
+	/* Cut sets that erased a block (a compaction) */
+	int compactions = 0;
+	/* Identifiers of the records, new in every set */
+	int n = 0;
+
+	assert_no_mark();
+
+	for (int round = 0; round < MARK_CUT_ROUNDS; round++) {
+		bool done = false;
+
+		for (uint32_t k = 1; !done; k++) {
+			zassert_true(k <= MARK_CUT_WRITES, "round %d: a set of more than %d writes",
+				     round, MARK_CUT_WRITES);
+
+			for (uint32_t len = 0; len <= MARK_CUT_LEN; len += MARK_CUT_STEP) {
+				hio_spool_id old = ID_BASE + 20 * n++;
+				hio_spool_id new = old + 10;
+
+				zassert_ok(hio_spool_mark_set(old, old + 1, 1));
+
+				uint32_t writes = flash_writes();
+				uint32_t erases = flash_erases();
+				flash_cut_writes(writes + k, len);
+				(void)hio_spool_mark_set(new, new + 1, 2);
+				/* The set made fewer writes: nothing cut */
+				done = flash_writes() - writes < k;
+				flash_cut_writes(0, 0);
+				if (!done && flash_erases() > erases) {
+					compactions++;
+				}
+
+				hio_spool_test_reboot();
+				zassert_ok(fs_unmount(&m_mnt));
+				zassert_ok(fs_mount(&m_mnt), "round %d cut %u/%u", round, k, len);
+
+				zassert_ok(hio_spool_mark_get(&f, &t, &c), "round %d cut %u/%u",
+					   round, k, len);
+				if (f == old && t == old + 1 && c == 1) {
+					zassert_false(done, "round %d: an uncut set lost", round);
+					olds++;
+				} else {
+					zassert_true(f == new && t == new + 1 && c == 2,
+						     "round %d cut %u/%u", round, k, len);
+					news++;
+				}
+
+				if (done) {
+					break;
+				}
+			}
+		}
+	}
+
+	TC_PRINT("%d cut sets: %d left the old record, %d the new one, %d compacted\n",
+		 olds + news, olds, news, compactions);
+	zassert_true(olds > 0 && news > MARK_CUT_ROUNDS, "the cuts did not hit the commit");
+	zassert_true(compactions > 0, "no cut hit a compaction");
+}
+
+/* After fill_fs(), take the blocks it leaves free (an append after a sync
+ * needs one to copy the last block to) with files of one block each, so that
+ * not a single block is free */
+static void fill_fs_blocks(void)
+{
+	struct fs_statvfs st;
+	char path[32];
+
+	memset(m_big, 0x55, BLOCK_LEN);
+
+	for (int i = 0;; i++) {
+		zassert_ok(fs_statvfs("/lfs1", &st));
+		if (!st.f_bfree) {
+			return;
+		}
+
+		zassert_true(i < FILLER_BLOCKS_MAX, "%lu blocks free", (unsigned long)st.f_bfree);
+		snprintf(path, sizeof(path), FILLER_BLOCK_PATH, i);
+		write_raw_path(path, m_big, BLOCK_LEN);
+	}
+}
+
+/* With the record created, a set and a clear work on a file system without a
+ * free block, also when the metadata of the directory of the record compacts
+ * (every rewrite is a commit there) */
+ZTEST(hio_spool, test_mark_set_fs_full)
+{
+	assert_no_mark();
+
+	fill_fs();
+	fill_fs_blocks();
+
+	uint32_t erases = flash_erases();
+	int sets = 2 * BLOCK_SIZE / 32;
+
+	for (int i = 0; i < sets; i++) {
+		zassert_ok(hio_spool_mark_set(ID_BASE + i, ID_BASE + 2 * i + 1, i), "set %d", i);
+	}
+
+	assert_mark(ID_BASE + sets - 1, ID_BASE + 2 * sets - 1, sets - 1);
+	zassert_true(flash_erases() > erases, "the metadata did not compact");
+
+	zassert_ok(hio_spool_mark_clear());
+	assert_no_mark();
+
+	unfill_fs_blocks();
+	zassert_ok(fs_unlink(FILLER_PATH));
 }
 
 ZTEST_SUITE(hio_spool, NULL, setup, before, NULL, NULL);

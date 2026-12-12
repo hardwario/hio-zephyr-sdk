@@ -69,6 +69,22 @@ int hio_spool_backend_clear(const hio_spool_id *keep, bool *kept);
  * not raise it cannot make room for a message */
 int hio_spool_backend_get_free(uint64_t *free_units);
 
+/* The commit record (hio_spool_mark_*()), apart from the messages */
+struct hio_spool_backend_mark {
+	hio_spool_id from;
+	hio_spool_id to;
+	uint32_t count;
+};
+
+/* Read the record; -ENOENT when the storage holds none or one not valid. A
+ * missing record is created (empty) on the way, so that the next write only
+ * rewrites it; when that fails, its error (-ENODEV for no storage at all). */
+int hio_spool_backend_mark_read(struct hio_spool_backend_mark *mark);
+
+/* Write the record; 0 only once it is committed to the storage. On error the
+ * storage holds the previous record or the new one. */
+int hio_spool_backend_mark_write(const struct hio_spool_backend_mark *mark);
+
 #ifdef __cplusplus
 }
 #endif

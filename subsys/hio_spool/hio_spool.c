@@ -827,6 +827,72 @@ int hio_spool_get_size(void)
 	return g_hio_spool_config.size;
 }
 
+/* A range hio_spool_mark_set() takes; (0, 0) is the empty record */
+static bool mark_valid(hio_spool_id from, hio_spool_id to)
+{
+	return to && from <= to;
+}
+
+/* The record is apart from the messages and the cache; the mutex serializes
+ * the access to it */
+static int mark_write(const struct hio_spool_backend_mark *mark)
+{
+	int ret;
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+	ret = hio_spool_backend_mark_write(mark);
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_mark_set(hio_spool_id from, hio_spool_id to, uint32_t count)
+{
+	if (!mark_valid(from, to)) {
+		return -EINVAL;
+	}
+
+	return mark_write(&(const struct hio_spool_backend_mark){
+		.from = from,
+		.to = to,
+		.count = count,
+	});
+}
+
+int hio_spool_mark_get(hio_spool_id *from, hio_spool_id *to, uint32_t *count)
+{
+	int ret;
+	struct hio_spool_backend_mark mark;
+
+	if (!from || !to || !count) {
+		return -EINVAL;
+	}
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+	ret = hio_spool_backend_mark_read(&mark);
+	k_mutex_unlock(&m_lock);
+
+	if (ret) {
+		return ret;
+	}
+
+	/* Empty (hio_spool_mark_clear()), or a range no set writes */
+	if (!mark_valid(mark.from, mark.to)) {
+		return -ENOENT;
+	}
+
+	*from = mark.from;
+	*to = mark.to;
+	*count = mark.count;
+
+	return 0;
+}
+
+int hio_spool_mark_clear(void)
+{
+	return mark_write(&(const struct hio_spool_backend_mark){0});
+}
+
 #if defined(CONFIG_ZTEST)
 /* A reboot for the tests: the state in RAM is gone, the storage stays */
 void hio_spool_test_reboot(void)

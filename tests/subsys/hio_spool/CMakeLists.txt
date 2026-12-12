@@ -61,7 +61,7 @@ set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool.c PROPERTIES
 # test_fs_unlink(), which can fail a delete, opens and stats files through
 # test_fs_open() and test_fs_stat(), which count them, and reads, seeks and
 # closes through test_fs_read(), test_fs_seek() and test_fs_close(), which
-# can fail
+# can fail, and writes through test_fs_write(), which can fail
 set_source_files_properties(${HIO_SPOOL_DIR}/hio_spool_littlefs.c PROPERTIES
-	COMPILE_OPTIONS "-Dfs_readdir(dir,entry)=test_fs_readdir(dir,entry);-Dfs_unlink(path)=test_fs_unlink(path);-Dfs_open(zfp,name,flags)=test_fs_open(zfp,name,flags);-Dfs_stat(path,entry)=test_fs_stat(path,entry);-Dfs_read(zfp,ptr,size)=test_fs_read(zfp,ptr,size);-Dfs_seek(zfp,offset,whence)=test_fs_seek(zfp,offset,whence);-Dfs_close(zfp)=test_fs_close(zfp)"
+	COMPILE_OPTIONS "-Dfs_readdir(dir,entry)=test_fs_readdir(dir,entry);-Dfs_unlink(path)=test_fs_unlink(path);-Dfs_open(zfp,name,flags)=test_fs_open(zfp,name,flags);-Dfs_stat(path,entry)=test_fs_stat(path,entry);-Dfs_read(zfp,ptr,size)=test_fs_read(zfp,ptr,size);-Dfs_seek(zfp,offset,whence)=test_fs_seek(zfp,offset,whence);-Dfs_close(zfp)=test_fs_close(zfp);-Dfs_write(zfp,ptr,size)=test_fs_write(zfp,ptr,size)"
 )

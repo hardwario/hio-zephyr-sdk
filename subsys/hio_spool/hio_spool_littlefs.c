@@ -15,6 +15,8 @@
 #include <zephyr/fs/fs.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 
 /* Standard includes */
 #include <errno.h>
@@ -59,6 +61,33 @@ BUILD_ASSERT(CONFIG_HIO_SPOOL_DEFAULT_SIZE == 0 ||
 #define FILEPATH_SIZE (sizeof(DIR_SPOOL) + FILENAME_SIZE)
 
 #define SECONDS_PER_DAY 86400
+
+/* The commit record: a file next to the spool directory, not in it, so that
+ * the walk and the clear of the directory never see it */
+#define MARK_PATH DIR_SPOOL ".mark"
+
+/* Layout of the record: the magic, the version (32 bits), `from`, `to` (64
+ * bits), `count` and the CRC-32 (IEEE) of all before it (32 bits), little
+ * endian. 32 B: LittleFS keeps a file up
+ * to its inline limit (inline_max: by default the cache size, at most an
+ * eighth of a block; an application may lower it, wimber sets 64 B) inline in
+ * the directory metadata, so a rewrite needs no free block. */
+#define MARK_MAGIC       "HSMK"
+#define MARK_MAGIC_LEN   (sizeof(MARK_MAGIC) - 1)
+#define MARK_VERSION     1
+#define MARK_OFF_VERSION MARK_MAGIC_LEN
+#define MARK_OFF_FROM    (MARK_OFF_VERSION + 4)
+#define MARK_OFF_TO      (MARK_OFF_FROM + 8)
+#define MARK_OFF_COUNT   (MARK_OFF_TO + 8)
+#define MARK_OFF_CRC     (MARK_OFF_COUNT + 4)
+#define MARK_SIZE        (MARK_OFF_CRC + 4)
+
+/* The record stays inline only up to inline_max of LittleFS, which is at most
+ * the cache size; an application that sets inline_max below MARK_SIZE makes a
+ * rewrite need a free block, so hio_spool_mark_set() can fail on a full file
+ * system */
+BUILD_ASSERT(CONFIG_FS_LITTLEFS_CACHE_SIZE >= MARK_SIZE,
+	     "the commit record does not fit the LittleFS cache (not inline)");
 
 /* Days since 1970-01-01 of a proleptic Gregorian date, year >= 1970 (Howard
  * Hinnant's days_from_civil) */
@@ -370,6 +399,33 @@ static __noinline int create_error(int err)
 	return -ENOSPC;
 }
 
+/* Write `buf` to the open `file` and close it; the first error wins. LittleFS
+ * commits the data on close (and keeps the previous content when a write
+ * failed), so its result matters too. */
+static int write_close(struct fs_file_t *file, const void *buf, size_t len)
+{
+	int ret = 0;
+
+	ssize_t written = fs_write(file, buf, len);
+	if (written < 0) {
+		LOG_ERR("Call `fs_write` failed: %d", (int)written);
+		ret = written;
+	} else if ((size_t)written < len) {
+		LOG_ERR("Incomplete write (%d of %u bytes)", (int)written, (unsigned int)len);
+		ret = -ENOSPC;
+	}
+
+	int res = fs_close(file);
+	if (res < 0) {
+		LOG_ERR("Call `fs_close` failed: %d", res);
+		if (!ret) {
+			ret = res;
+		}
+	}
+
+	return ret;
+}
+
 int hio_spool_backend_save(const void *buf, size_t len, int64_t ts, const hio_spool_id *newest,
 			   hio_spool_id *id)
 {
@@ -391,30 +447,11 @@ int hio_spool_backend_save(const void *buf, size_t len, int64_t ts, const hio_sp
 		return create_error(ret);
 	}
 
-	ssize_t written = fs_write(&file, buf, len);
-	if (written < 0) {
-		LOG_ERR("Call `fs_write` failed: %d", (int)written);
-		ret = written;
-	} else if ((size_t)written < len) {
-		LOG_ERR("Incomplete write (%d of %u bytes)", (int)written, (unsigned int)len);
-		ret = -ENOSPC;
-	} else {
-		ret = 0;
-	}
-
-	/* LittleFS commits the data on close - its result matters too */
-	int res = fs_close(&file);
-	if (res < 0) {
-		LOG_ERR("Call `fs_close` failed: %d", res);
-		if (!ret) {
-			ret = res;
-		}
-	}
-
+	ret = write_close(&file, buf, len);
 	if (ret) {
 		/* Do not leave a partial message behind - it would be sent as a
 		 * corrupted frame (or, when empty, dropped only on the next drain) */
-		res = fs_unlink(filepath);
+		int res = fs_unlink(filepath);
 		if (res < 0) {
 			/* It stays - not the clean -ENOSPC the front-end retries */
 			LOG_ERR("Call `fs_unlink` failed: %d", res);
@@ -815,6 +852,102 @@ int hio_spool_backend_get_free(uint64_t *free_units)
 	}
 
 	*free_units = stat.f_bfree;
+
+	return 0;
+}
+
+/* Rewrite the record in place: no truncation, the whole record from the start
+ * of the file, so its size stays (a short file left by a reset during the
+ * create grows to it) */
+static __noinline int mark_write(const uint8_t *buf)
+{
+	int ret;
+	struct fs_file_t file;
+
+	fs_file_t_init(&file);
+
+	ret = fs_open(&file, MARK_PATH, FS_O_CREATE | FS_O_WRITE);
+	if (ret < 0) {
+		LOG_ERR("Call `fs_open` failed: %d", ret);
+		return ret;
+	}
+
+	return write_close(&file, buf, MARK_SIZE);
+}
+
+static void mark_encode(const struct hio_spool_backend_mark *mark, uint8_t *buf)
+{
+	memcpy(buf, MARK_MAGIC, MARK_MAGIC_LEN);
+	sys_put_le32(MARK_VERSION, &buf[MARK_OFF_VERSION]);
+	sys_put_le64(mark->from, &buf[MARK_OFF_FROM]);
+	sys_put_le64(mark->to, &buf[MARK_OFF_TO]);
+	sys_put_le32(mark->count, &buf[MARK_OFF_COUNT]);
+	sys_put_le32(crc32_ieee(buf, MARK_OFF_CRC), &buf[MARK_OFF_CRC]);
+}
+
+int hio_spool_backend_mark_write(const struct hio_spool_backend_mark *mark)
+{
+	uint8_t buf[MARK_SIZE];
+
+	mark_encode(mark, buf);
+
+	return mark_write(buf);
+}
+
+int hio_spool_backend_mark_read(struct hio_spool_backend_mark *mark)
+{
+	int ret;
+	struct fs_file_t file;
+	/* Zeroed: a short read leaves no stack bytes in it to check */
+	uint8_t buf[MARK_SIZE] = {0};
+
+	fs_file_t_init(&file);
+
+	ret = fs_open(&file, MARK_PATH, FS_O_READ);
+	if (ret == -ENOENT) {
+		/* Create it while the file system has room, so that a write
+		 * on a full one later only rewrites it; there is no record
+		 * either way */
+		mark_encode(&(const struct hio_spool_backend_mark){0}, buf);
+		ret = mark_write(buf);
+		if (ret) {
+			/* -ENOENT of fs_open() also means no file system
+			 * mounted there: no answer about the record */
+			return ret == -ENOENT ? -ENODEV : ret;
+		}
+
+		LOG_INF("Created " MARK_PATH);
+
+		return -ENOENT;
+	} else if (ret < 0) {
+		LOG_ERR("Call `fs_open` failed: %d", ret);
+		return ret;
+	}
+
+	ssize_t len = fs_read(&file, buf, sizeof(buf));
+	close_file(&file);
+
+	if (len < 0) {
+		LOG_ERR("Call `fs_read` failed: %d", (int)len);
+		return len;
+	}
+
+	/* Short (a reset during the create), of another format or version, or
+	 * corrupt */
+	if ((size_t)len < MARK_SIZE || memcmp(buf, MARK_MAGIC, MARK_MAGIC_LEN) ||
+	    sys_get_le32(&buf[MARK_OFF_VERSION]) != MARK_VERSION) {
+		LOG_WRN("Record " MARK_PATH " not valid (%d B)", (int)len);
+		return -ENOENT;
+	}
+
+	if (sys_get_le32(&buf[MARK_OFF_CRC]) != crc32_ieee(buf, MARK_OFF_CRC)) {
+		LOG_WRN("Record " MARK_PATH " CRC mismatch");
+		return -ENOENT;
+	}
+
+	mark->from = sys_get_le64(&buf[MARK_OFF_FROM]);
+	mark->to = sys_get_le64(&buf[MARK_OFF_TO]);
+	mark->count = sys_get_le32(&buf[MARK_OFF_COUNT]);
 
 	return 0;
 }
