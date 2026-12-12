@@ -718,9 +718,13 @@ static int init_step(const char *name, int (*step)(void))
 #if defined(CONFIG_HIO_CLOUD_SPOOL)
 /* Reads the spool state into RAM on the cloud thread, so that the first save
  * does not walk the spool directory inside the deadline of a send. Before
- * m_lock, which the init then holds until the session is set up. */
+ * m_lock, which the init then holds until the session is set up. Ends the hold
+ * of the sends from hio_cloud_init() on (see hio_cloud_spool_tx_boot()), also
+ * with the spool inactive. */
 static void spool_preload(void)
 {
+	hio_cloud_spool_tx_boot_done();
+
 	if (!spool_active()) {
 		return;
 	}
@@ -842,6 +846,12 @@ int hio_cloud_init(struct hio_cloud_options *options)
 	k_work_queue_start(&m_work_q, m_work_q_stack, K_THREAD_STACK_SIZEOF(m_work_q_stack),
 			   WORK_Q_PRIORITY, NULL);
 	k_thread_name_set(&m_work_q.thread, "hio_cloud");
+
+#if defined(CONFIG_HIO_CLOUD_SPOOL)
+	/* The sends store their messages until the init work is past the
+	 * spool: transfer() does not wait for the session */
+	hio_cloud_spool_tx_boot();
+#endif
 
 	k_event_post(&m_cloud_events, EVENT_STARTED_SET);
 
@@ -1184,7 +1194,8 @@ static int drain_start_locked(void)
  * @retval 0  Loaded as @p *id and marked in flight.
  * @retval 1  Skipped (@p *id is the one picked); the drain goes on.
  * @retval <0 The drain stops: -ENOENT no message left, -ETIMEDOUT the load
- *            took the time left for the transfer, -EAGAIN or other error. */
+ *            took the time left for the transfer, -EBUSY an export
+ *            transaction holds the spool now, -EAGAIN or other error. */
 static int drain_load_locked(k_timepoint_t end, bool first, hio_spool_id *id)
 {
 	int ret = first ? hio_spool_peek(id) : hio_spool_read_after(*id, id);
@@ -1239,6 +1250,14 @@ static int drain_load_locked(k_timepoint_t end, bool first, hio_spool_id *id)
 		return -ETIMEDOUT;
 	}
 
+	/* A begin since the check of the drain loop. The begin moves without
+	 * the spool lock, so one right after this check still finds this
+	 * message in transfer: the accepted duplicate of the message in
+	 * transfer at the begin. */
+	if (hio_cloud_spool_tx_held()) {
+		return -EBUSY;
+	}
+
 	hio_cloud_spool_set_inflight(id);
 
 	return 0;
@@ -1250,7 +1269,8 @@ static int drain_load_locked(k_timepoint_t end, bool first, hio_spool_id *id)
  * and marked in flight in one hold of the spool lock, sent without it, then
  * deleted. The drain stops when the time left is under SPOOL_DRAIN_FRAGMENT_MIN_S
  * per fragment of the next message, at a transfer error, at a delete error (the
- * message is marked sent), and when the spool lock stays busy. */
+ * message is marked sent), when the spool lock stays busy, and before each
+ * message while an export transaction holds the spool. */
 static void spool_drain(k_timepoint_t end)
 {
 	k_timepoint_t drain_end = sys_timepoint_calc(SPOOL_DRAIN_MAX);
@@ -1277,7 +1297,8 @@ static void spool_drain(k_timepoint_t end)
 	hio_cloud_spool_unlock();
 
 	/* Nothing is loaded without the time for one fragment */
-	for (bool first = true; !ret && drain_time_left(drain_end, 1); first = false) {
+	for (bool first = true; !ret && !hio_cloud_spool_tx_held() && drain_time_left(drain_end, 1);
+	     first = false) {
 		if (hio_cloud_spool_lock(spool_lock_timeout(drain_end))) {
 			LOG_WRN("Spool lock not acquired, drain stopped");
 			break;
@@ -1325,24 +1346,30 @@ static int encode_spool_variant(hio_cloud_data_encode_cb spool_cb, void *user_da
 	return ret;
 }
 
-/* With no time left for the transfer: stores the message (its variant of
- * @p spool_cb, see encode_spool_variant()), waiting at most
- * SPOOL_LOCK_TIMEOUT for the spool lock.
+/* Stores the message (its variant of @p spool_cb, see
+ * encode_spool_variant()), waiting at most SPOOL_LOCK_TIMEOUT for the spool
+ * lock.
+ *
+ * @retval 0  Stored.
+ * @retval <0 Not stored. */
+static int spool_store_variant(hio_cloud_data_encode_cb spool_cb, void *user_data)
+{
+	hio_spool_id id = 0;
+	int ret = encode_spool_variant(spool_cb, user_data);
+
+	return ret ? ret : spool_store_current(SPOOL_LOCK_TIMEOUT, false, &id);
+}
+
+/* With no time left for the transfer: stores the message, see
+ * spool_store_variant().
  *
  * @retval HIO_CLOUD_SEND_SPOOLED Stored.
  * @retval -ETIMEDOUT             Not stored either. */
 static int spool_store_no_time(hio_cloud_data_encode_cb spool_cb, void *user_data)
 {
-	hio_spool_id id = 0;
-
 	LOG_WRN("No time left for the transfer");
 
-	if (encode_spool_variant(spool_cb, user_data) ||
-	    spool_store_current(SPOOL_LOCK_TIMEOUT, false, &id)) {
-		return -ETIMEDOUT;
-	}
-
-	return HIO_CLOUD_SEND_SPOOLED;
+	return spool_store_variant(spool_cb, user_data) ? -ETIMEDOUT : HIO_CLOUD_SEND_SPOOLED;
 }
 
 /* write-ahead with no time left for the transfer after the save of the
@@ -1363,13 +1390,59 @@ static int spool_wa_no_time(int save_ret, hio_spool_id id)
 	return HIO_CLOUD_SEND_SPOOLED;
 }
 
+/* send_spooled() while an export transaction holds the spool: stores the
+ * message without a transfer (spool_store_variant()), in both modes and
+ * with or without time left, so that nothing leaves the spool meanwhile. A
+ * message that cannot be stored is sent without the spool and without a
+ * drain, while there is time for it. Each callback is called at most once.
+ *
+ * @retval HIO_CLOUD_SEND_SPOOLED Stored.
+ * @retval 0                      Not stored, sent.
+ * @retval <0                     Neither: the error of @p data_cb, the
+ *                                transfer error, -ETIMEDOUT with no time
+ *                                left. */
+static int send_held(k_timepoint_t end, hio_cloud_data_encode_cb data_cb,
+		     hio_cloud_data_encode_cb spool_cb, void *user_data)
+{
+	int ret;
+
+	/* Without spool_cb the message to send is the one stored */
+	if (data_cb && !spool_cb) {
+		ret = encode_cb(data_cb, user_data);
+		if (ret) {
+			return ret;
+		}
+
+		data_cb = NULL;
+	}
+
+	if (!spool_store_variant(spool_cb, user_data)) {
+		return HIO_CLOUD_SEND_SPOOLED;
+	}
+
+	if (data_cb && !sys_timepoint_expired(end)) {
+		ret = encode_cb(data_cb, user_data);
+		if (ret) {
+			return ret;
+		}
+	}
+
+	if (sys_timepoint_expired(end)) {
+		LOG_WRN("No time left for the transfer");
+		return -ETIMEDOUT;
+	}
+
+	return send_transfer(end);
+}
+
 /* Sends a data message with the spool active, as the `spool-mode` config item
  * says; m_lock must be held. m_transfer_buf holds the message, unless
  * @p data_cb with @p user_data encodes it here. @p spool_cb with @p user_data
  * (only with @p data_cb) encodes the variant to store; without it, the
  * message sent is the one stored. Each callback is called at most once, and
  * with @p spool_cb the message of @p data_cb is never stored. With no time
- * left for the transfer the message is stored, in both modes.
+ * left for the transfer the message is stored, in both modes. While an export
+ * transaction holds the spool, see send_held().
  *
  * @retval 0                      Sent.
  * @retval HIO_CLOUD_SEND_SPOOLED Not sent, stored.
@@ -1382,6 +1455,10 @@ static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb data_cb,
 	bool write_ahead = g_hio_cloud_config.spool_mode != HIO_CLOUD_SPOOL_MODE_ON_FAILURE;
 	hio_spool_id id = 0;
 	int ret;
+
+	if (hio_cloud_spool_tx_held()) {
+		return send_held(end, data_cb, spool_cb, user_data);
+	}
 
 	/* The message to send first, unless it is not the one stored and
 	 * write-ahead stores first, or there is no time to send it */
@@ -1407,8 +1484,7 @@ static int send_spooled(k_timepoint_t end, hio_cloud_data_encode_cb data_cb,
 
 		/* A failed transfer leaves the frame in m_transfer_buf, the one
 		 * stored unless spool_cb encodes another */
-		if (encode_spool_variant(spool_cb, user_data) ||
-		    spool_store_current(SPOOL_LOCK_TIMEOUT, false, &id)) {
+		if (spool_store_variant(spool_cb, user_data)) {
 			return ret;
 		}
 

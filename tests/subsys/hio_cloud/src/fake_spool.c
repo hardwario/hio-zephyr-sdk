@@ -54,7 +54,8 @@ static const char m_log_letter[FAKE_SPOOL_FN_COUNT] = {
 	[FAKE_SPOOL_MSG_READ] = 'M',      [FAKE_SPOOL_POP] = 'O',
 	[FAKE_SPOOL_DELETE] = 'D',        [FAKE_SPOOL_COUNT] = 'N',
 	[FAKE_SPOOL_CLEAR] = 'C',         [FAKE_SPOOL_CLEAR_KEEP] = 'K',
-	[FAKE_SPOOL_PRELOAD] = 'I',
+	[FAKE_SPOOL_PRELOAD] = 'I',       [FAKE_SPOOL_MARK_SET] = 'W',
+	[FAKE_SPOOL_MARK_GET] = 'G',      [FAKE_SPOOL_MARK_CLEAR] = 'X',
 };
 
 void fake_spool_reset(void)
@@ -637,6 +638,82 @@ int hio_spool_preload(void)
 	k_mutex_lock(&m_lock, K_FOREVER);
 
 	int ret = enter(FAKE_SPOOL_PRELOAD);
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_mark_set(hio_spool_id from, hio_spool_id to, uint32_t count)
+{
+	int err = id_hook(FAKE_SPOOL_MARK_SET, from);
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_MARK_SET);
+
+	if (!ret) {
+		ret = err;
+	}
+
+	if (!ret && (from > to || !to)) {
+		ret = -EINVAL;
+	}
+
+	if (!ret) {
+		g_fake_spool.mark.set = true;
+		g_fake_spool.mark.from = from;
+		g_fake_spool.mark.to = to;
+		g_fake_spool.mark.count = count;
+		ret = g_fake_spool.mark_set_stored_err;
+		g_fake_spool.mark_set_stored_err = 0;
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_mark_get(hio_spool_id *from, hio_spool_id *to, uint32_t *count)
+{
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_MARK_GET);
+
+	if (!ret && (!from || !to || !count)) {
+		ret = -EINVAL;
+	}
+
+	if (!ret && !g_fake_spool.mark.set) {
+		ret = -ENOENT;
+	}
+
+	if (!ret) {
+		*from = g_fake_spool.mark.from;
+		*to = g_fake_spool.mark.to;
+		*count = g_fake_spool.mark.count;
+	}
+
+	k_mutex_unlock(&m_lock);
+
+	return ret;
+}
+
+int hio_spool_mark_clear(void)
+{
+	int err = id_hook(FAKE_SPOOL_MARK_CLEAR, 0);
+
+	k_mutex_lock(&m_lock, K_FOREVER);
+
+	int ret = enter(FAKE_SPOOL_MARK_CLEAR);
+
+	if (!ret) {
+		ret = err;
+	}
+
+	if (!ret) {
+		g_fake_spool.mark.set = false;
+	}
 
 	k_mutex_unlock(&m_lock);
 

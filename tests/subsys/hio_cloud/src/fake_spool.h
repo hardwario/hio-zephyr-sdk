@@ -51,6 +51,9 @@ enum fake_spool_fn {
 	FAKE_SPOOL_CLEAR,
 	FAKE_SPOOL_CLEAR_KEEP,
 	FAKE_SPOOL_PRELOAD,
+	FAKE_SPOOL_MARK_SET,
+	FAKE_SPOOL_MARK_GET,
+	FAKE_SPOOL_MARK_CLEAR,
 	FAKE_SPOOL_GET_SIZE,
 	FAKE_SPOOL_FN_COUNT,
 };
@@ -65,25 +68,37 @@ struct fake_spool {
 	 * mutex of the fake (e.g. to sleep while the caller holds its locks) */
 	void (*save_hook)(void);
 	/* Called at the start of each load, open_msg and delete with its
-	 * identifier, and of each list_after with its bound (0 for none), in the
-	 * calling thread and outside the mutex of the fake (it may sleep); a
-	 * nonzero return fails the call with it, changing nothing (but ids[0]
-	 * of list_after, see FAKE_SPOOL_ID_JUNK) */
+	 * identifier, of each list_after with its bound (0 for none), of each
+	 * mark_set with its first identifier and of each mark_clear with 0, in
+	 * the calling thread and outside the mutex of the fake (it may sleep);
+	 * a nonzero return fails the call with it, changing nothing (but
+	 * ids[0] of list_after, see FAKE_SPOOL_ID_JUNK) */
 	int (*id_hook)(enum fake_spool_fn fn, hio_spool_id id);
 	/* The msg_read call (1-based, as counted in calls[]) that fails with
 	 * late_err after its first chunk went to the callback, 0 for none */
 	int late_read;
 	int late_err;
+	/* The next mark_set stores the record, then fails with this (an error
+	 * after the commit of the file); 0 for none, cleared by that call */
+	int mark_set_stored_err;
 
 	/* Recorded: calls of each function, also the failed ones */
 	int calls[FAKE_SPOOL_FN_COUNT];
 	/* Order of the calls, one letter each (hio_spool_get_size() is not logged):
 	 * S save, P peek, R read_after, A list_after, L load, U open_msg,
 	 * M msg_read, O pop, D delete, N count, C clear, K clear_keep,
-	 * I preload */
+	 * I preload, W mark_set, G mark_get, X mark_clear */
 	char log[FAKE_SPOOL_LOG_MAX + 1];
 	/* `max` of the last list_after */
 	size_t list_max;
+
+	/* The commit record (hio_spool_mark_*()); a test may set it */
+	struct {
+		bool set;
+		hio_spool_id from;
+		hio_spool_id to;
+		uint32_t count;
+	} mark;
 };
 
 extern struct fake_spool g_fake_spool;

@@ -81,6 +81,8 @@ if(TEST_SPOOL)
 	CONFIG_HIO_CLOUD_SPOOL=1
 	CONFIG_HIO_CLOUD_SPOOL_SEND_TIMEOUT=300
 	CONFIG_HIO_CLOUD_SPOOL_DRAIN_MAX=60
+	# Short, so that a test waits it out
+	CONFIG_HIO_CLOUD_SPOOL_EXPORT_HOLD_TIMEOUT=2
 	# For the real hio_cloud_config.c
 	CONFIG_HIO_CLOUD_DEFAULT_ADDR="192.0.2.1"
 	CONFIG_HIO_CLOUD_DEFAULT_ADDR2=""
@@ -136,6 +138,7 @@ if(TEST_SPOOL)
 	src/test_spool_send.c
 	src/test_spool_state.c
 	src/test_spool_store.c
+	src/test_spool_tx.c
     )
     # Counts the hash calls of the export line, see src/test_spool_line.c
     target_link_options(app PUBLIC

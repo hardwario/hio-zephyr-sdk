@@ -395,7 +395,7 @@ ZTEST(hio_cloud_atci, test_fake_range)
 ZTEST(hio_cloud_atci, test_test_cmd)
 {
 	at_expect("AT$SPOOL=?", "$SPOOL: (\"read\",\"export\",\"pop\",\"delete\",\"clear\","
-				"\"fake\")\r\nOK\r\n");
+				"\"fake\",\"begin\",\"commit\",\"rollback\",\"state\")\r\nOK\r\n");
 }
 
 ZTEST(hio_cloud_atci, test_unknown_subcommand)
@@ -551,4 +551,231 @@ ZTEST(hio_cloud_atci, test_export_invalid_args)
 	}
 
 	zassert_equal(g_stub.page_calls, 0);
+}
+
+/* ---- Export transaction ---- */
+
+ZTEST(hio_cloud_atci, test_tx_begin)
+{
+	at_expect("AT$SPOOL=\"begin\"", "OK\r\n");
+
+	zassert_equal(g_stub.tx_begin_calls, 1);
+	zassert_equal_ptr(g_stub.tx_owner, &test_atci, "the owner is the instance");
+
+	g_stub.tx_ret = -EBUSY;
+	at_expect("AT$SPOOL=\"begin\"", error_text(-EBUSY));
+
+	zassert_equal(g_stub.tx_begin_calls, 2);
+	zassert_equal(g_stub.tx_rollback_calls, 0);
+}
+
+ZTEST(hio_cloud_atci, test_tx_rollback)
+{
+	at_expect("AT$SPOOL=\"rollback\"", "OK\r\n");
+
+	zassert_equal(g_stub.tx_rollback_calls, 1);
+	zassert_equal_ptr(g_stub.tx_owner, &test_atci, "the owner is the instance");
+
+	g_stub.tx_ret = -EPERM;
+	at_expect("AT$SPOOL=\"rollback\"", error_text(-EPERM));
+
+	zassert_equal(g_stub.tx_rollback_calls, 2);
+	zassert_equal(g_stub.tx_begin_calls, 0);
+}
+
+ZTEST(hio_cloud_atci, test_tx_state)
+{
+	static const struct {
+		enum hio_cloud_spool_tx state;
+		int result;
+		const char *expected;
+	} cases[] = {
+		{HIO_CLOUD_SPOOL_TX_IDLE, 0, "$SPOOL: \"idle\",0\r\nOK\r\n"},
+		{HIO_CLOUD_SPOOL_TX_BOOT, 0, "$SPOOL: \"boot\",0\r\nOK\r\n"},
+		{HIO_CLOUD_SPOOL_TX_OPEN, 3, "$SPOOL: \"open\",3\r\nOK\r\n"},
+		{HIO_CLOUD_SPOOL_TX_DELETING, 0, "$SPOOL: \"deleting\",0\r\nOK\r\n"},
+		{HIO_CLOUD_SPOOL_TX_ERROR, -EIO, "$SPOOL: \"error\",-5\r\nOK\r\n"},
+		{HIO_CLOUD_SPOOL_TX_IDLE, 1680, "$SPOOL: \"idle\",1680\r\nOK\r\n"},
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		g_stub.tx_state = cases[i].state;
+		g_stub.tx_result = cases[i].result;
+
+		at_expect("AT$SPOOL=\"state\"", cases[i].expected);
+	}
+
+	zassert_equal(g_stub.tx_begin_calls + g_stub.tx_rollback_calls, 0);
+}
+
+ZTEST(hio_cloud_atci, test_tx_bad_arguments)
+{
+	static const char *const cmds[] = {
+		"AT$SPOOL=\"begin\",1", "AT$SPOOL=\"begin\",",    "AT$SPOOL=\"rollback\",x",
+		"AT$SPOOL=\"state\",0", "AT$SPOOL=\"rollbackx\"", "AT$SPOOL=\"stat\"",
+		"AT$SPOOL=\"beginn\"",  "AT$SPOOL=\"commit\",1",  "AT$SPOOL=\"commit\",",
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(cmds); i++) {
+		at_expect(cmds[i], error_text(-EINVAL));
+	}
+
+	zassert_equal(g_stub.tx_begin_calls + g_stub.tx_rollback_calls + g_stub.tx_commit_calls, 0);
+}
+
+/* Bar 4, 14: the commit answers OK once its record is stored, then its
+ * delete runs on the ATCI thread, and its progress and end go out as URCs */
+ZTEST(hio_cloud_atci, test_tx_commit)
+{
+	g_stub.tx_run_steps = 3;
+	g_stub.tx_run_total = 5;
+
+	at_expect("AT$SPOOL=\"commit\"", "OK\r\n"
+					 "@SPOOL: \"deleting\",0,5\r\n"
+					 "@SPOOL: \"deleting\",1,5\r\n"
+					 "@SPOOL: \"end\",2\r\n");
+
+	zassert_equal(g_stub.tx_commit_calls, 1);
+	zassert_equal_ptr(g_stub.tx_owner, &test_atci, "the owner is the instance");
+	zassert_equal(g_stub.tx_run_calls, 1);
+	zassert_equal(g_stub.tx_failed_calls, 0);
+	zassert_equal_ptr(g_stub.tx_run_thread, test_atci.thread, "not on the ATCI thread");
+	zassert_equal(g_stub.tx_run_tx_len, strlen("OK\r\n"), "the delete ran before the OK");
+
+	/* An empty window */
+	stub_reset();
+	g_stub.tx_run_steps = 1;
+
+	at_expect("AT$SPOOL=\"commit\"", "OK\r\n@SPOOL: \"end\",0\r\n");
+
+	/* The next command after the delete */
+	at_expect("AT$SPOOL=\"state\"", "$SPOOL: \"idle\",0\r\nOK\r\n");
+}
+
+/* Bar 8: a failed delete ends with the error URC */
+ZTEST(hio_cloud_atci, test_tx_commit_delete_error)
+{
+	g_stub.tx_run_steps = 2;
+	g_stub.tx_run_total = 5;
+	g_stub.tx_run_err = -EIO;
+
+	at_expect("AT$SPOOL=\"commit\"", "OK\r\n"
+					 "@SPOOL: \"deleting\",0,5\r\n"
+					 "@SPOOL: \"end\",\"error\",-5\r\n");
+}
+
+/* A commit whose delete cannot be deferred: no delete before the answer, the
+ * error, ERROR (hio_cloud_spool_tx_failed()) */
+ZTEST(hio_cloud_atci, test_tx_commit_no_defer)
+{
+	g_stub.tx_commit_defer = true;
+
+	at_expect("AT$SPOOL=\"commit\"", error_text(-EBUSY));
+	/* The deferred function of the command ran before the next one */
+	at_expect("AT$SPOOL=\"state\"", "$SPOOL: \"idle\",0\r\nOK\r\n");
+
+	zassert_equal(g_stub.tx_run_calls, 0);
+	zassert_equal(g_stub.tx_failed_calls, 1);
+	zassert_equal(g_stub.tx_failed_err, -EBUSY);
+	zassert_equal(g_stub.tx_commit_defer_runs, 1);
+}
+
+/* Bar 7: a refused commit (no transaction, another owner, the record not
+ * stored) answers the error and deletes nothing */
+ZTEST(hio_cloud_atci, test_tx_commit_refused)
+{
+	static const int errs[] = {-ENOENT, -EBUSY, -EIO};
+
+	for (size_t i = 0; i < ARRAY_SIZE(errs); i++) {
+		g_stub.tx_commit_ret = errs[i];
+
+		at_expect("AT$SPOOL=\"commit\"", error_text(errs[i]));
+	}
+
+	zassert_equal(g_stub.tx_commit_calls, ARRAY_SIZE(errs));
+	zassert_equal(g_stub.tx_run_calls, 0);
+}
+
+/* A page restarts the inactivity timeout of the transaction of the instance
+ * before it starts, and each line closed whole and each marker goes to its
+ * window with the bound of the page */
+ZTEST(hio_cloud_atci, test_tx_export_window)
+{
+	stub_page_add(10, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(11, NULL, -EBADMSG, false);
+	stub_page_add(12, STUB_LINE_VECTOR, 0, false);
+
+	at_expect("AT$SPOOL=\"export\",5,9", "$SPOOL: 10,\"" STUB_LINE_VECTOR "\"\r\n"
+					     "$SPOOL: 11,\"\"\r\n"
+					     "$SPOOL: 12,\"" STUB_LINE_VECTOR "\"\r\nOK\r\n");
+
+	zassert_equal(g_stub.tx_touch_calls, 1);
+	zassert_equal(g_stub.tx_touch_page_calls, 0, "touched after the page");
+	zassert_equal(g_stub.tx_exported_calls, 3);
+
+	static const struct {
+		hio_spool_id id;
+		int err;
+	} calls[] = {{10, 0}, {11, -EBADMSG}, {12, 0}};
+
+	for (int i = 0; i < 3; i++) {
+		const struct stub_tx_exported *e = &g_stub.tx_exported[i];
+
+		zassert_equal_ptr(e->owner, &test_atci);
+		zassert_true(e->after_set);
+		zassert_equal(e->after, 9);
+		zassert_equal(e->id, calls[i].id);
+		zassert_equal(e->err, calls[i].err);
+	}
+
+	/* A line goes to the window once it is closed */
+	zassert_true(g_stub.tx_exported[0].tx_len > 3);
+	zassert_mem_equal(&m_mock.tx_buf[g_stub.tx_exported[0].tx_len - 3], "\"\r\n", 3);
+
+	/* From the oldest one */
+	stub_reset();
+	stub_page_add(10, STUB_LINE_VECTOR, 0, false);
+
+	at_expect("AT$SPOOL=\"export\"", "$SPOOL: 10,\"" STUB_LINE_VECTOR "\"\r\nOK\r\n");
+
+	zassert_equal(g_stub.tx_touch_calls, 1);
+	zassert_equal(g_stub.tx_exported_calls, 1);
+	zassert_false(g_stub.tx_exported[0].after_set);
+}
+
+/* A line cut short and an error that ends the page do not go to the window */
+ZTEST(hio_cloud_atci, test_tx_export_cut_line)
+{
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(2, STUB_LINE_VECTOR STUB_LINE_VECTOR, -EIO, true);
+	g_stub.page[1].pieces = 1;
+
+	at_expect("AT$SPOOL=\"export\"", "$SPOOL: 1,\"" STUB_LINE_VECTOR "\"\r\n"
+					 "$SPOOL: 2,\"" STUB_LINE_VECTOR "\"\r\n"
+					 "ERROR: \"-5\"\r\n\r\n");
+
+	zassert_equal(g_stub.tx_exported_calls, 1);
+	zassert_equal(g_stub.tx_exported[0].id, 1);
+
+	stub_reset();
+	stub_page_add(2, NULL, -ENODEV, true);
+
+	at_expect("AT$SPOOL=\"export\"", error_text(-ENODEV));
+
+	zassert_equal(g_stub.tx_exported_calls, 0);
+}
+
+/* The end of the session of an instance ends its transaction */
+ZTEST(hio_cloud_atci, test_tx_disconnect)
+{
+	m_mock.handler(HIO_ATCI_BACKEND_EVT_TX_RDY, m_mock.handler_ctx);
+	zassert_equal(g_stub.tx_disconnected_calls, 0);
+
+	m_mock.handler(HIO_ATCI_BACKEND_EVT_DISABLED, m_mock.handler_ctx);
+
+	zassert_equal(g_stub.tx_disconnected_calls, 1);
+	zassert_equal_ptr(g_stub.tx_owner, &test_atci, "the owner is the instance");
+
+	/* Still active */
+	at_expect("AT$SPOOL=\"begin\"", "OK\r\n");
 }

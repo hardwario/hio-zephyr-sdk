@@ -5,11 +5,13 @@
  */
 
 #include "stubs.h"
+#include "mock_backend.h"
 
 #include "hio_cloud_backend.h"
 #include "hio_cloud_spool.h"
 
 /* HIO includes */
+#include <hio/hio_atci.h>
 #include <hio/hio_cloud.h>
 #include <hio/hio_config.h>
 #include <hio/hio_spool.h>
@@ -182,6 +184,103 @@ int hio_cloud_spool_fake(int count, k_timeout_t timeout)
 	g_stub.timeout = timeout;
 
 	return g_stub.ret;
+}
+
+enum hio_cloud_spool_tx hio_cloud_spool_tx_get(int *result)
+{
+	if (result) {
+		*result = g_stub.tx_result;
+	}
+
+	return g_stub.tx_state;
+}
+
+int hio_cloud_spool_tx_begin(const void *owner)
+{
+	g_stub.tx_begin_calls++;
+	g_stub.tx_owner = owner;
+
+	return g_stub.tx_ret;
+}
+
+int hio_cloud_spool_tx_rollback(const void *owner)
+{
+	g_stub.tx_rollback_calls++;
+	g_stub.tx_owner = owner;
+
+	return g_stub.tx_ret;
+}
+
+static void stub_commit_defer(const struct hio_atci *atci, void *user_data)
+{
+	ARG_UNUSED(atci);
+	ARG_UNUSED(user_data);
+
+	g_stub.tx_commit_defer_runs++;
+}
+
+int hio_cloud_spool_tx_commit(const void *owner)
+{
+	g_stub.tx_commit_calls++;
+	g_stub.tx_owner = owner;
+
+	if (g_stub.tx_commit_defer) {
+		zassert_ok(hio_atci_defer(owner, stub_commit_defer, NULL));
+	}
+
+	return g_stub.tx_commit_ret;
+}
+
+void hio_cloud_spool_tx_failed(int err)
+{
+	g_stub.tx_failed_calls++;
+	g_stub.tx_failed_err = err;
+}
+
+void hio_cloud_spool_tx_run(void)
+{
+	g_stub.tx_run_calls++;
+	g_stub.tx_run_thread = k_current_get();
+	g_stub.tx_run_tx_len = m_mock.tx_len;
+
+	if (!g_stub.tx_run_steps) {
+		return;
+	}
+
+	for (int i = 0; i < g_stub.tx_run_steps - 1; i++) {
+		hio_cloud_spool_tx_notify(false, i, g_stub.tx_run_total, 0);
+	}
+
+	hio_cloud_spool_tx_notify(true, g_stub.tx_run_steps - 1, g_stub.tx_run_total,
+				  g_stub.tx_run_err);
+}
+
+void hio_cloud_spool_tx_touch(const void *owner)
+{
+	g_stub.tx_touch_calls++;
+	g_stub.tx_touch_page_calls = g_stub.page_calls;
+	g_stub.tx_owner = owner;
+}
+
+void hio_cloud_spool_tx_exported(const void *owner, const hio_spool_id *after, hio_spool_id id,
+				 int err)
+{
+	zassert_true(g_stub.tx_exported_calls < STUB_PAGE_MAX, "too many exported calls");
+
+	g_stub.tx_exported[g_stub.tx_exported_calls++] = (struct stub_tx_exported){
+		.owner = owner,
+		.after_set = after != NULL,
+		.after = after ? *after : 0,
+		.id = id,
+		.err = err,
+		.tx_len = m_mock.tx_len,
+	};
+}
+
+void hio_cloud_spool_tx_disconnected(const void *owner)
+{
+	g_stub.tx_disconnected_calls++;
+	g_stub.tx_owner = owner;
 }
 
 int hio_spool_count(int *count)

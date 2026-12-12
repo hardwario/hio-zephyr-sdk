@@ -87,6 +87,8 @@ static int spool_result(const struct hio_atci *atci, int ret)
 struct spool_line {
 	const struct hio_atci *atci;
 	const hio_spool_id *id;
+	/* The bound of a page */
+	const hio_spool_id *after;
 	bool open;
 };
 
@@ -145,16 +147,25 @@ static int spool_export(const struct hio_atci *atci, const hio_spool_id *after, 
 }
 
 /* Closes the line of a page, or writes the marker of a message that cannot
- * be exported now */
+ * be exported now; either goes to the window of an export transaction of the
+ * instance */
 static int spool_page_end_cb(hio_spool_id id, int err, void *user_data)
 {
 	struct spool_line *line = user_data;
+	int ret;
 
 	if (!err) {
 		line->open = false;
 
-		return hio_atci_println(line->atci, "\"");
+		ret = hio_atci_println(line->atci, "\"");
+		if (!ret) {
+			hio_cloud_spool_tx_exported(line->atci, line->after, id, 0);
+		}
+
+		return ret;
 	}
+
+	hio_cloud_spool_tx_exported(line->atci, line->after, id, err);
 
 	return spool_marker(line->atci, id);
 }
@@ -165,8 +176,10 @@ static __noinline int spool_page(const struct hio_atci *atci, const hio_spool_id
 				 int count)
 {
 	hio_spool_id id = HIO_CLOUD_SPOOL_ID_NONE;
-	struct spool_line line = {.atci = atci, .id = &id};
+	struct spool_line line = {.atci = atci, .id = &id, .after = after};
 	int ret;
+
+	hio_cloud_spool_tx_touch(atci);
 
 	ret = hio_cloud_spool_read_page(after, count, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT,
 					HIO_CLOUD_SPOOL_EXPORT_PAGE_TIME, &id, spool_line_cb,
@@ -180,9 +193,96 @@ static __noinline int spool_page(const struct hio_atci *atci, const hio_spool_id
 	return spool_result(atci, ret);
 }
 
+/* AT$SPOOL="state": the state of the export transaction and the result of the
+ * last commit, for an application that lost a URC */
+static int spool_state(const struct hio_atci *atci)
+{
+	int result;
+	enum hio_cloud_spool_tx state = hio_cloud_spool_tx_get(&result);
+
+	hio_atci_printfln(atci, "$SPOOL: \"%s\",%d", hio_cloud_spool_tx_name(state), result);
+
+	return 0;
+}
+
+/* The end of a session of an ATCI instance ends its export transaction. With
+ * two instances, the owner is read before the state changes: a transaction
+ * the other instance began in between can end too (nothing is deleted). */
+static void spool_disconnected(const struct hio_atci *atci)
+{
+	hio_cloud_spool_tx_disconnected(atci);
+}
+
+HIO_ATCI_DISABLE_LISTENER_DEFINE(spool_tx_listener, spool_disconnected);
+
+/* URCs of the delete of a commit, from the thread of the delete with no lock
+ * of the spool held */
+void hio_cloud_spool_tx_notify(bool end, uint32_t deleted, uint32_t total, int err)
+{
+	if (!end) {
+		hio_atci_broadcastf("@SPOOL: \"deleting\",%u,%u", deleted, total);
+	} else if (err) {
+		hio_atci_broadcastf("@SPOOL: \"end\",\"error\",%d", err);
+	} else {
+		hio_atci_broadcastf("@SPOOL: \"end\",%u", deleted);
+	}
+}
+
+/* The delete of a commit, on the ATCI thread after the OK of the commit and
+ * without its output lock, so that the URCs go out meanwhile */
+static void spool_commit_run(const struct hio_atci *atci, void *user_data)
+{
+	ARG_UNUSED(atci);
+	ARG_UNUSED(user_data);
+
+	hio_cloud_spool_tx_run();
+}
+
+/* AT$SPOOL="commit": OK once the record of the window is stored, then the
+ * delete, whose end goes out as a URC */
+static int spool_commit(const struct hio_atci *atci)
+{
+	int ret = hio_cloud_spool_tx_commit(atci);
+
+	if (!ret) {
+		/* Last: the deferred function runs whatever the handler returns */
+		ret = hio_atci_defer(atci, spool_commit_run, NULL);
+		if (ret) {
+			/* Not expected from a handler. ERROR keeps the record:
+			 * a commit again, or the next boot, deletes the window. */
+			LOG_ERR("Call `hio_atci_defer` failed: %d", ret);
+			hio_cloud_spool_tx_failed(ret);
+		}
+	}
+
+	return spool_result(atci, ret);
+}
+
+/* The subcommands without an argument of the export transaction */
+static int spool_tx(const struct hio_atci *atci, const char *cmd)
+{
+	if (!strcmp(cmd, "begin")) {
+		return spool_result(atci, hio_cloud_spool_tx_begin(atci));
+	}
+
+	if (!strcmp(cmd, "commit")) {
+		return spool_commit(atci);
+	}
+
+	if (!strcmp(cmd, "rollback")) {
+		return spool_result(atci, hio_cloud_spool_tx_rollback(atci));
+	}
+
+	if (!strcmp(cmd, "state")) {
+		return spool_state(atci);
+	}
+
+	return spool_result(atci, -EINVAL);
+}
+
 static int at_spool_set(const struct hio_atci *atci, char *argv)
 {
-	char cmd[sizeof("delete")];
+	char cmd[sizeof("rollback")];
 	const char *p = argv;
 	hio_spool_id id;
 	bool def;
@@ -268,7 +368,11 @@ static int at_spool_set(const struct hio_atci *atci, char *argv)
 				    hio_cloud_spool_fake(count, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT));
 	}
 
-	return spool_result(atci, -EINVAL);
+	if (!hio_tok_end(p)) {
+		return spool_result(atci, -EINVAL);
+	}
+
+	return spool_tx(atci, cmd);
 }
 
 static int at_spool_read(const struct hio_atci *atci)
@@ -289,8 +393,8 @@ static int at_spool_read(const struct hio_atci *atci)
 
 static int at_spool_test(const struct hio_atci *atci)
 {
-	hio_atci_println(atci,
-			 "$SPOOL: (\"read\",\"export\",\"pop\",\"delete\",\"clear\",\"fake\")");
+	hio_atci_println(atci, "$SPOOL: (\"read\",\"export\",\"pop\",\"delete\",\"clear\",\"fake\","
+			       "\"begin\",\"commit\",\"rollback\",\"state\")");
 
 	return 0;
 }
@@ -299,7 +403,10 @@ HIO_ATCI_CMD_REGISTER(spool, "$SPOOL", CONFIG_HIO_CLOUD_ATCI_CMD_AUTH_FLAGS, NUL
 		      at_spool_read, at_spool_test,
 		      "Spool of unsent messages: ?=count,size; \"read\"[,<id>], "
 		      "\"export\"[,<count>[,<id>]], \"pop\", \"delete\",<id>, \"clear\", "
-		      "\"fake\"[,<count>]. Upload a line without a duplicate only after the "
-		      "delete of its message succeeded.");
+		      "\"fake\"[,<count>]; export transaction: \"begin\", \"commit\" (deletes "
+		      "the exported messages, URC @SPOOL: \"end\"; again after an error, counts "
+		      "only its own deletes), \"rollback\", \"state\" "
+		      "(idle|boot|open|deleting|error,<result of the last commit>). Upload a line "
+		      "without a duplicate only after the delete of its message succeeded.");
 
 #endif /* CONFIG_HIO_CLOUD_SPOOL */

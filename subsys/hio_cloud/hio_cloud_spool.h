@@ -242,6 +242,183 @@ int hio_cloud_spool_read_page(const hio_spool_id *after, int count, k_timeout_t 
 			      k_timeout_t page_time, hio_spool_id *id, hio_cloud_spool_line_cb cb,
 			      hio_cloud_spool_end_cb end_cb, void *user_data);
 
+/*
+ * Export transaction (AT$SPOOL="begin", "commit", "rollback"): while it is
+ * not idle, nothing leaves the spool for the cloud (see
+ * hio_cloud_spool_tx_held()), so that the messages a service application
+ * exported stay stored until it confirms them with a commit, which deletes
+ * them. The state is in RAM only; the transitions are atomic (one of two
+ * concurrent ones wins).
+ *
+ * The functions take the instance running the transaction as @p owner (the
+ * ATCI instance; any pointer unique to it): only the owner advances the
+ * window of an open transaction, and only its disconnect ends it. The window
+ * (exp_*) is touched only from the thread of the owner. One instance at a
+ * time is assumed (see m_tx_owner in hio_cloud_spool.c).
+ */
+
+/* States of the export transaction; IDLE is the default, also without
+ * hio_cloud_init() */
+enum hio_cloud_spool_tx {
+	HIO_CLOUD_SPOOL_TX_IDLE = 0,
+	/* From hio_cloud_init() to the end of the preload of the spool */
+	HIO_CLOUD_SPOOL_TX_BOOT,
+	/* begin: the export runs */
+	HIO_CLOUD_SPOOL_TX_OPEN,
+	/* The delete of a commit runs */
+	HIO_CLOUD_SPOOL_TX_DELETING,
+	/* The delete of a commit failed: held until a commit finishes it, a
+	 * clear (which clears the record; a failed one stays in ERROR and fails
+	 * the clear) or a restart */
+	HIO_CLOUD_SPOOL_TX_ERROR,
+};
+
+/* The state; the result of the last commit (the number of messages it
+ * deleted or its error, 0 before any) into @p result (may be NULL). The
+ * state is read first, so a result goes with the state it was set for. A
+ * commit again after ERROR counts only the messages it deleted itself (in
+ * the result and in hio_cloud_spool_tx_notify()), not those of the failed
+ * delete. */
+enum hio_cloud_spool_tx hio_cloud_spool_tx_get(int *result);
+
+/* The name of @p state, as AT$SPOOL="state" prints it and the log shows it */
+static inline const char *hio_cloud_spool_tx_name(enum hio_cloud_spool_tx state)
+{
+	switch (state) {
+	case HIO_CLOUD_SPOOL_TX_IDLE:
+		return "idle";
+	case HIO_CLOUD_SPOOL_TX_BOOT:
+		return "boot";
+	case HIO_CLOUD_SPOOL_TX_OPEN:
+		return "open";
+	case HIO_CLOUD_SPOOL_TX_DELETING:
+		return "deleting";
+	case HIO_CLOUD_SPOOL_TX_ERROR:
+		return "error";
+	}
+
+	return "?";
+}
+
+/* Whether the sends hold the spool: in every state but IDLE, a send through
+ * the spool stores its message without a transfer, and no drain runs */
+bool hio_cloud_spool_tx_held(void);
+
+/* hio_cloud_init(), before the cloud thread starts: IDLE or OPEN (an export
+ * begun before the init, ended) to BOOT, so that no send transfers before
+ * hio_cloud_spool_tx_boot_done() */
+void hio_cloud_spool_tx_boot(void);
+
+/* The cloud thread, before its first spool call (also with the spool
+ * inactive): finishes the delete of a commit cut by a reset, then BOOT to
+ * IDLE. With a record of a commit (hio_spool_mark_get()), BOOT to DELETING,
+ * the delete of its window as hio_cloud_spool_tx_run() does (with nothing in
+ * flight after the reset, also the message a commit skipped), the record
+ * cleared, IDLE. A failed delete or clear leaves the record for the next boot
+ * and IDLE, so that a device with a failing storage goes on sending. A record
+ * that cannot be read (e.g. -ENODEV) is left alone. Nothing when the state is
+ * not BOOT (a commit before hio_cloud_init() deletes its window itself). */
+void hio_cloud_spool_tx_boot_done(void);
+
+/* AT$SPOOL="begin": IDLE to OPEN with an empty window, or, in OPEN of the same
+ * @p owner, only restarts the inactivity timeout
+ * (CONFIG_HIO_CLOUD_SPOOL_EXPORT_HOLD_TIMEOUT), which ends an open
+ * transaction like a rollback.
+ *
+ * @retval 0      Open.
+ * @retval -EBUSY BOOT, DELETING, ERROR, or OPEN of another owner. */
+int hio_cloud_spool_tx_begin(const void *owner);
+
+/* AT$SPOOL="rollback": OPEN to IDLE, nothing deleted.
+ *
+ * @retval 0      IDLE now (also when it was IDLE or BOOT).
+ * @retval -EBUSY OPEN of another owner.
+ * @retval -EPERM After a commit (DELETING, ERROR). */
+int hio_cloud_spool_tx_rollback(const void *owner);
+
+/* AT$SPOOL="commit": in OPEN of @p owner, stores the record of the window
+ * (hio_spool_mark_set(); none for an empty window) and moves to DELETING; in
+ * ERROR (a failed delete), of any owner, moves to DELETING with the record
+ * stored already. hio_cloud_spool_tx_run() must follow: once this returned 0,
+ * the window is deleted (at the latest by the next boot).
+ *
+ * A failed hio_spool_mark_set() may have stored the record all the same: the
+ * record is read again (hio_spool_mark_get()), and when it is the window,
+ * the commit succeeds.
+ *
+ * @retval 0       DELETING.
+ * @retval -ENOENT Not OPEN nor ERROR (also after the timeout or the
+ *                 disconnect): nothing to commit, nothing deleted.
+ * @retval -EBUSY  OPEN of another owner.
+ * @retval <0      The error of hio_spool_mark_set(), nothing deleted. With
+ *                 no record or another one read again: OPEN again, with the
+ *                 inactivity timeout restarted. With the record not read:
+ *                 ERROR with the error as the result (a commit again deletes
+ *                 the window, the next boot too when the record was
+ *                 stored). */
+int hio_cloud_spool_tx_commit(const void *owner);
+
+/* The delete after hio_cloud_spool_tx_commit(), in DELETING only: deletes the
+ * stored messages from the first to the last identifier of the window,
+ * oldest first, but the one in flight (its send deletes it); a message sent
+ * but not deleted is deleted (not counted). The progress and the end go to
+ * hio_cloud_spool_tx_notify(). Then the record is cleared and IDLE, the
+ * result the number of messages deleted; or, at an error of the delete or of
+ * the clear, ERROR with the record kept, the result the error.
+ *
+ * Lists up to HIO_CLOUD_SPOOL_PAGE_BATCH identifiers at a time into the
+ * buffer of the pages, under the page lock, and deletes each with the spool
+ * lock (lock order as hio_cloud_spool_read_page()); takes seconds per batch
+ * on flash, about a minute for a full spool. The calling thread needs the
+ * stack of hio_spool_delete() and hio_spool_list_after() (see hio_spool.h)
+ * and of hio_cloud_spool_tx_notify(). */
+void hio_cloud_spool_tx_run(void);
+
+/* The delete after hio_cloud_spool_tx_commit() cannot run (the caller could
+ * not schedule hio_cloud_spool_tx_run()): DELETING to ERROR with the result
+ * @p err. The record of the window stays: a commit again, or the next boot,
+ * deletes it. Nothing in another state. */
+void hio_cloud_spool_tx_failed(int err);
+
+/* Period of the progress of a delete (hio_cloud_spool_tx_notify()) */
+#define HIO_CLOUD_SPOOL_TX_NOTIFY_PERIOD K_SECONDS(2)
+
+/* Progress of the delete of a commit (hio_cloud_spool_tx_run() and the
+ * completion at the boot): with @p end false, @p deleted of the @p total
+ * lines of the window deleted so far, at the start (0) and then at most every
+ * HIO_CLOUD_SPOOL_TX_NOTIFY_PERIOD, checked after each message; with @p end,
+ * the delete finished (@p err 0, @p deleted messages deleted) or stopped with
+ * @p err. Called with no lock of the spool or of the pages held, in the thread
+ * of the delete. A weak function that does nothing: hio_cloud_atci.c
+ * (CONFIG_HIO_CLOUD_ATCI) sends the URCs. */
+void hio_cloud_spool_tx_notify(bool end, uint32_t deleted, uint32_t total, int err);
+
+/* Start of a page of the export of @p owner: in its open transaction,
+ * restarts the inactivity timeout */
+void hio_cloud_spool_tx_touch(const void *owner);
+
+/* After each message of a page of the export of @p owner, newer than
+ * @p after (NULL: from the oldest one): @p err is 0 when the line of @p id
+ * went out whole, else the error of its marker. In the open transaction of
+ * @p owner, the first line sets the window to @p id, a line after the window
+ * extends it while the page continues the window (@p after within it), and a
+ * marker freezes the window for the rest of the transaction. */
+void hio_cloud_spool_tx_exported(const void *owner, const hio_spool_id *after, hio_spool_id id,
+				 int err);
+
+/* The session of @p owner ended (disconnect): ends its open transaction like
+ * a rollback. Runs in the context of the ATCI backend: atomics and
+ * non-blocking work calls only. */
+void hio_cloud_spool_tx_disconnected(const void *owner);
+
+#if defined(CONFIG_ZTEST)
+/* Sets the state and clears the result of the last commit, for the tests */
+void hio_cloud_spool_tx_test_set(enum hio_cloud_spool_tx state);
+
+/* The window of the transaction, for the tests */
+void hio_cloud_spool_tx_test_window(hio_spool_id *from, hio_spool_id *to, uint32_t *count);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

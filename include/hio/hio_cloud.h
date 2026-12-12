@@ -152,7 +152,9 @@ typedef void (*hio_cloud_cb)(enum hio_cloud_event event, union hio_cloud_event_d
  * Initializes the transport and starts the cloud work queue, which sets up the
  * session in the background (create session, upload of the decoder, the encoder
  * and the config); see hio_cloud_wait_initialized(). The send, receive and
- * poll functions return -EPERM until this function has succeeded.
+ * poll functions return -EPERM until this function has succeeded. From this
+ * function to the end of the preload of the spool, a send with the spool
+ * active is stored, not transferred; the next successful send drains it.
  *
  * @param options Options; referenced, not copied, so they must stay valid.
  *
@@ -779,7 +781,8 @@ int hio_cloud_spool_delete(hio_spool_id id, k_timeout_t timeout);
  *
  * @retval 0       Deleted (a message in flight stays).
  * @retval -EAGAIN The spool lock was not acquired within @p timeout.
- * @retval <0      Other error of the spool.
+ * @retval <0      Other error of the spool, also of the record of a failed
+ *                 commit of an export (AT$SPOOL="commit") after the delete.
  */
 int hio_cloud_spool_clear(k_timeout_t timeout);
 #endif

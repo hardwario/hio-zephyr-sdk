@@ -7,6 +7,8 @@
 #ifndef TESTS_SUBSYS_HIO_CLOUD_ATCI_STUBS_H_
 #define TESTS_SUBSYS_HIO_CLOUD_ATCI_STUBS_H_
 
+#include "hio_cloud_spool.h"
+
 /* HIO includes */
 #include <hio/hio_spool.h>
 
@@ -24,6 +26,17 @@
 
 /* Messages of the stubbed hio_cloud_spool_read_page() */
 #define STUB_PAGE_MAX 4
+
+/* A call of the stubbed hio_cloud_spool_tx_exported() */
+struct stub_tx_exported {
+	const void *owner;
+	bool after_set;
+	hio_spool_id after;
+	hio_spool_id id;
+	int err;
+	/* Calls of the page callbacks before it: the line closed before it */
+	size_t tx_len;
+};
 
 /* One message of the stubbed page */
 struct stub_page_msg {
@@ -78,6 +91,41 @@ struct stub_spool {
 	k_timeout_t timeout;
 	k_timeout_t page_time;
 	int cb_ret;
+
+	/* The export transaction (hio_cloud_spool_tx_*()): the result of begin
+	 * and rollback, and the state and result of hio_cloud_spool_tx_get() */
+	int tx_ret;
+	enum hio_cloud_spool_tx tx_state;
+	int tx_result;
+	/* Record: the calls and the owner of the last one */
+	int tx_begin_calls;
+	int tx_rollback_calls;
+	int tx_touch_calls;
+	/* page_calls at the last hio_cloud_spool_tx_touch() */
+	int tx_touch_page_calls;
+	int tx_disconnected_calls;
+	/* hio_cloud_spool_tx_commit(): its result; hio_cloud_spool_tx_run():
+	 * its calls, the thread and the output before it, and the progress it
+	 * reports through hio_cloud_spool_tx_notify() (deleted of total, every
+	 * step but the last one, which ends with run_err) */
+	int tx_commit_ret;
+	int tx_commit_calls;
+	int tx_run_calls;
+	k_tid_t tx_run_thread;
+	size_t tx_run_tx_len;
+	int tx_run_steps;
+	uint32_t tx_run_total;
+	int tx_run_err;
+	/* hio_cloud_spool_tx_commit() takes the deferred function of the
+	 * command first (so that the handler cannot); its runs */
+	bool tx_commit_defer;
+	int tx_commit_defer_runs;
+	/* hio_cloud_spool_tx_failed(): its calls and the last error */
+	int tx_failed_calls;
+	int tx_failed_err;
+	const void *tx_owner;
+	struct stub_tx_exported tx_exported[STUB_PAGE_MAX];
+	int tx_exported_calls;
 };
 
 extern struct stub_spool g_stub;

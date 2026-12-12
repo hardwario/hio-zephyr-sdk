@@ -310,6 +310,19 @@ ZTEST(hio_cloud_shell_spool, test_shell_export_marker)
 	zassert_not_null(strstr(m_output, "command succeeded"), "output: %s", m_output);
 }
 
+/* The shell has no export transaction: its export neither restarts the
+ * inactivity timeout nor goes to the window */
+ZTEST(hio_cloud_shell_spool, test_shell_export_no_tx)
+{
+	stub_page_add(1, STUB_LINE_VECTOR, 0, false);
+	stub_page_add(2, NULL, -EBADMSG, false);
+
+	zassert_ok(run(&m_test_shell, "cloud spool export"));
+	zassert_equal(g_stub.page_calls, 1);
+	zassert_equal(g_stub.tx_touch_calls, 0);
+	zassert_equal(g_stub.tx_exported_calls, 0);
+}
+
 /* Messages, though without a line */
 ZTEST(hio_cloud_shell_spool, test_shell_export_only_markers)
 {

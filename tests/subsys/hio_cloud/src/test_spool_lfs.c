@@ -241,6 +241,7 @@ static void after(void *fixture)
 	}
 
 	g_hio_cloud_config.spool_mode = m_mode;
+	hio_cloud_spool_tx_test_set(HIO_CLOUD_SPOOL_TX_IDLE);
 	g_stub_rtc_ts = 0;
 	g_stub_serial_number = STUB_SERIAL_NUMBER;
 	g_stub_claim_token = STUB_CLAIM_TOKEN;
@@ -894,4 +895,86 @@ ZTEST(hio_cloud_spool_lfs, test_lfs_export_one_lookup)
 	zassert_equal(m_fs_opens, 1);
 	zassert_equal(m_fs_stats, 0);
 	zassert_equal(count_files(NULL), ARRAY_SIZE(ids) - 1);
+}
+
+/* ---- Export transaction over LittleFS (no notify hook: the weak one) ---- */
+
+static const int m_tx_owner;
+
+/* Opens a transaction whose window is ids[first..last], continued from
+ * ids[first - 1], and commits it */
+static void tx_commit_window(const hio_spool_id *ids, int first, int last)
+{
+	zassert_ok(hio_cloud_spool_tx_begin(&m_tx_owner));
+
+	for (int i = first; i <= last; i++) {
+		hio_cloud_spool_tx_exported(&m_tx_owner, &ids[first - 1], ids[i], 0);
+	}
+
+	zassert_ok(hio_cloud_spool_tx_commit(&m_tx_owner));
+}
+
+static void assert_no_record(void)
+{
+	hio_spool_id from;
+	hio_spool_id to;
+	uint32_t count;
+
+	zassert_equal(hio_spool_mark_get(&from, &to, &count), -ENOENT);
+}
+
+/* Bar 4, 9: a window over more than one listing batch; the record is in the
+ * file system until the delete clears it */
+ZTEST(hio_cloud_spool_lfs, test_lfs_commit_batches)
+{
+	static hio_spool_id ids[70];
+	static hio_spool_id left[3];
+	hio_spool_id from;
+	hio_spool_id to;
+	uint32_t count;
+	int result;
+
+	g_hio_spool_config.size = 100;
+	zassert_ok(hio_cloud_spool_fake(ARRAY_SIZE(ids), K_SECONDS(10)));
+	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
+
+	tx_commit_window(ids, 1, ARRAY_SIZE(ids) - 2);
+	zassert_ok(hio_spool_mark_get(&from, &to, &count));
+	zassert_equal(from, ids[1]);
+	zassert_equal(to, ids[ARRAY_SIZE(ids) - 2]);
+	zassert_equal(count, ARRAY_SIZE(ids) - 2);
+
+	hio_cloud_spool_tx_run();
+
+	zassert_equal(hio_cloud_spool_tx_get(&result), HIO_CLOUD_SPOOL_TX_IDLE);
+	zassert_equal(result, ARRAY_SIZE(ids) - 2);
+	zassert_equal(stored_ids(left, ARRAY_SIZE(left)), 2);
+	zassert_equal(left[0], ids[0]);
+	zassert_equal(left[1], ids[ARRAY_SIZE(ids) - 1]);
+	assert_no_record();
+}
+
+/* Bar 10: a commit cut by a reset before its delete: the boot deletes the
+ * window of the record, the messages before and after it stay */
+ZTEST(hio_cloud_spool_lfs, test_lfs_boot_completes)
+{
+	hio_spool_id ids[5];
+	hio_spool_id left[3];
+	int result;
+
+	zassert_ok(hio_cloud_spool_fake(ARRAY_SIZE(ids), K_SECONDS(10)));
+	zassert_equal(stored_ids(ids, ARRAY_SIZE(ids)), ARRAY_SIZE(ids));
+
+	tx_commit_window(ids, 1, 3);
+
+	reboot();
+	hio_cloud_spool_tx_test_set(HIO_CLOUD_SPOOL_TX_BOOT);
+	hio_cloud_spool_tx_boot_done();
+
+	zassert_equal(hio_cloud_spool_tx_get(&result), HIO_CLOUD_SPOOL_TX_IDLE);
+	zassert_equal(result, 3);
+	zassert_equal(stored_ids(left, ARRAY_SIZE(left)), 2);
+	zassert_equal(left[0], ids[0]);
+	zassert_equal(left[1], ids[4]);
+	assert_no_record();
 }

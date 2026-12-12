@@ -20,6 +20,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/__assert.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
@@ -819,6 +820,498 @@ int hio_cloud_spool_read_page(const hio_spool_id *after, int count, k_timeout_t 
 	return ret;
 }
 
+/* Export transaction, see hio_cloud_spool.h */
+
+#define TX_TIMEOUT_MS (CONFIG_HIO_CLOUD_SPOOL_EXPORT_HOLD_TIMEOUT * MSEC_PER_SEC)
+
+static atomic_t m_tx_state = ATOMIC_INIT(HIO_CLOUD_SPOOL_TX_IDLE);
+static atomic_t m_tx_result;
+/* The owner of the open transaction; NULL while a begin opens one. The owner
+ * and the state are separate atomics read one after the other, so the
+ * transactions assume one instance at a time: with two, a call that checked
+ * its owner before its transaction ended can act on one the other instance
+ * began meanwhile, and a begin that loses the move from IDLE can clear the
+ * owner of the one that won (which then only the timeout ends, nothing
+ * deleted). */
+static atomic_ptr_t m_tx_owner;
+/* End of the inactivity timeout, k_uptime_get_32() [ms] */
+static atomic_t m_tx_deadline;
+
+/* The window of the transaction: the messages from m_exp_from to m_exp_to
+ * (m_exp_count lines) went out whole; empty while m_exp_count is 0. Touched
+ * only from the thread of the owner. */
+static hio_spool_id m_exp_from;
+static hio_spool_id m_exp_to;
+static uint32_t m_exp_count;
+/* A marker ended the window */
+static bool m_exp_frozen;
+
+/* The window a commit deletes, from its move to DELETING: what the delete and
+ * a commit again after an ERROR read, whatever a late call of the owner does
+ * to the window */
+static hio_spool_id m_del_from;
+static hio_spool_id m_del_to;
+static uint32_t m_del_count;
+
+/* Moves the state from @p from to @p to, logging the change; false when the
+ * state is not @p from */
+static bool tx_move(enum hio_cloud_spool_tx from, enum hio_cloud_spool_tx to, const char *why)
+{
+	if (!atomic_cas(&m_tx_state, from, to)) {
+		return false;
+	}
+
+	LOG_INF("Spool export %s -> %s (%s)", hio_cloud_spool_tx_name(from),
+		hio_cloud_spool_tx_name(to), why);
+
+	return true;
+}
+
+/* The inactivity timeout on the system work queue: ends an open transaction
+ * once the deadline passed. k_work_reschedule() does not stop a run already
+ * queued, so the handler checks the deadline and reschedules itself before
+ * it. */
+static void tx_timeout_handler(struct k_work *work)
+{
+	int32_t left = (int32_t)((uint32_t)atomic_get(&m_tx_deadline) - k_uptime_get_32());
+
+	if (left > 0) {
+		k_work_reschedule(k_work_delayable_from_work(work), K_MSEC(left));
+		return;
+	}
+
+	tx_move(HIO_CLOUD_SPOOL_TX_OPEN, HIO_CLOUD_SPOOL_TX_IDLE, "timeout");
+}
+
+static K_WORK_DELAYABLE_DEFINE(m_tx_timeout, tx_timeout_handler);
+
+static void tx_restart_timeout(void)
+{
+	atomic_set(&m_tx_deadline, (atomic_val_t)(k_uptime_get_32() + TX_TIMEOUT_MS));
+	k_work_reschedule(&m_tx_timeout, K_MSEC(TX_TIMEOUT_MS));
+}
+
+/* Ends an open transaction (rollback, disconnect, clear): OPEN to IDLE, with
+ * the timeout cancelled (no wake-up for nothing); false when not OPEN */
+static bool tx_close(const char *why)
+{
+	if (!tx_move(HIO_CLOUD_SPOOL_TX_OPEN, HIO_CLOUD_SPOOL_TX_IDLE, why)) {
+		return false;
+	}
+
+	k_work_cancel_delayable(&m_tx_timeout);
+
+	return true;
+}
+
+/* An open transaction of @p owner */
+static bool tx_open_by(const void *owner)
+{
+	return atomic_get(&m_tx_state) == HIO_CLOUD_SPOOL_TX_OPEN &&
+	       atomic_ptr_get(&m_tx_owner) == owner;
+}
+
+enum hio_cloud_spool_tx hio_cloud_spool_tx_get(int *result)
+{
+	/* The state first: the result is set before the state moves */
+	enum hio_cloud_spool_tx state = (enum hio_cloud_spool_tx)atomic_get(&m_tx_state);
+
+	if (result) {
+		*result = (int)atomic_get(&m_tx_result);
+	}
+
+	return state;
+}
+
+bool hio_cloud_spool_tx_held(void)
+{
+	return atomic_get(&m_tx_state) != HIO_CLOUD_SPOOL_TX_IDLE;
+}
+
+void hio_cloud_spool_tx_boot(void)
+{
+	if (!tx_move(HIO_CLOUD_SPOOL_TX_IDLE, HIO_CLOUD_SPOOL_TX_BOOT, "init") &&
+	    !tx_move(HIO_CLOUD_SPOOL_TX_OPEN, HIO_CLOUD_SPOOL_TX_BOOT, "init")) {
+		/* Committed before the init: its delete ends the hold */
+		LOG_WRN("Spool export %s at the init",
+			hio_cloud_spool_tx_name(hio_cloud_spool_tx_get(NULL)));
+	}
+}
+
+__weak void hio_cloud_spool_tx_notify(bool end, uint32_t deleted, uint32_t total, int err)
+{
+	ARG_UNUSED(end);
+	ARG_UNUSED(deleted);
+	ARG_UNUSED(total);
+	ARG_UNUSED(err);
+}
+
+/* Deletes the stored messages from @p from to @p to (@p total lines of the
+ * window), see hio_cloud_spool_tx_run(); counts them in @p deleted. Releases
+ * the page lock for each notify, then goes on with the listing in m_page_ids
+ * when it still holds the messages after the last one handled
+ * (page_resume(): another page may have listed meanwhile), or lists again
+ * after it. */
+static int tx_delete(hio_spool_id from, hio_spool_id to, uint32_t total, uint32_t *deleted)
+{
+	k_timepoint_t notify = sys_timepoint_calc(HIO_CLOUD_SPOOL_TX_NOTIFY_PERIOD);
+	/* No message has the identifier 0 */
+	hio_spool_id bound = from ? from - 1 : 0;
+	bool end = false;
+	int ret = 0;
+
+	hio_cloud_spool_tx_notify(false, 0, total, 0);
+
+	while (!end && !ret) {
+		if (k_mutex_lock(&m_page_lock, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT)) {
+			return -EAGAIN;
+		}
+
+		int i = page_resume(&bound);
+
+		if (i < 0) {
+			ret = page_list(&bound, ARRAY_SIZE(m_page_ids));
+			i = 0;
+
+			/* A short listing reached the end of the spool */
+			end = m_page_n < ARRAY_SIZE(m_page_ids);
+		}
+
+		for (; !ret && i < (int)m_page_n; i++) {
+			if (m_page_ids[i] > to) {
+				end = true;
+				break;
+			}
+
+			bound = m_page_ids[i];
+
+			/* -EBUSY: in flight; -ENOENT: gone, or sent (deleted now) */
+			ret = hio_cloud_spool_delete(bound, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
+			if (!ret) {
+				(*deleted)++;
+			} else if (ret == -EBUSY || ret == -ENOENT) {
+				ret = 0;
+			}
+
+			/* The last message of the window */
+			if (bound >= to) {
+				end = true;
+				break;
+			}
+
+			if (!ret && sys_timepoint_expired(notify)) {
+				end = false;
+				break;
+			}
+		}
+
+		k_mutex_unlock(&m_page_lock);
+
+		if (!ret && sys_timepoint_expired(notify)) {
+			hio_cloud_spool_tx_notify(false, *deleted, total, 0);
+			notify = sys_timepoint_calc(HIO_CLOUD_SPOOL_TX_NOTIFY_PERIOD);
+		}
+	}
+
+	return ret;
+}
+
+/* The end of a delete: @p ret 0 cleared the record of the window. The result,
+ * the state (IDLE, or @p failed at an error) and the notify. */
+static void tx_end(int ret, uint32_t deleted, enum hio_cloud_spool_tx failed)
+{
+	if (ret) {
+		LOG_ERR("Delete of the export failed: %d", ret);
+	}
+
+	atomic_set(&m_tx_result, ret ? ret : (atomic_val_t)deleted);
+	tx_move(HIO_CLOUD_SPOOL_TX_DELETING, ret ? failed : HIO_CLOUD_SPOOL_TX_IDLE,
+		ret ? "delete failed" : "deleted");
+	hio_cloud_spool_tx_notify(true, deleted, 0, ret);
+}
+
+/* The delete of the window from @p from to @p to (@p count lines) of a
+ * commit in DELETING, then its record cleared and IDLE; @p failed at an error
+ * (the record stays) */
+static void tx_delete_window(hio_spool_id from, hio_spool_id to, uint32_t count,
+			     enum hio_cloud_spool_tx failed)
+{
+	uint32_t deleted = 0;
+	int ret = tx_delete(from, to, count, &deleted);
+
+	if (!ret) {
+		ret = hio_spool_mark_clear();
+	}
+
+	tx_end(ret, deleted, failed);
+}
+
+void hio_cloud_spool_tx_boot_done(void)
+{
+	hio_spool_id from;
+	hio_spool_id to;
+	uint32_t count;
+	int ret = hio_spool_mark_get(&from, &to, &count);
+
+	if (ret) {
+		/* Not -ENOENT: nothing known about the record, left alone */
+		if (ret != -ENOENT) {
+			LOG_ERR("Call `hio_spool_mark_get` failed: %d", ret);
+		}
+
+		tx_move(HIO_CLOUD_SPOOL_TX_BOOT, HIO_CLOUD_SPOOL_TX_IDLE, "boot");
+		return;
+	}
+
+	if (!tx_move(HIO_CLOUD_SPOOL_TX_BOOT, HIO_CLOUD_SPOOL_TX_DELETING, "boot, commit record")) {
+		return;
+	}
+
+	LOG_INF("Deleting the export of a commit: %llu to %llu", (unsigned long long)from,
+		(unsigned long long)to);
+
+	/* The record stays for the next boot */
+	tx_delete_window(from, to, count, HIO_CLOUD_SPOOL_TX_IDLE);
+}
+
+int hio_cloud_spool_tx_begin(const void *owner)
+{
+	if (tx_open_by(owner)) {
+		tx_restart_timeout();
+		return 0;
+	}
+
+	if (atomic_get(&m_tx_state) != HIO_CLOUD_SPOOL_TX_IDLE) {
+		return -EBUSY;
+	}
+
+	/* Before the move: the previous owner does not act on the new
+	 * transaction before its owner is set, and a run of the timeout still
+	 * queued finds the new deadline, not the old one, which would end the
+	 * transaction at once */
+	atomic_ptr_set(&m_tx_owner, NULL);
+	atomic_set(&m_tx_deadline, (atomic_val_t)(k_uptime_get_32() + TX_TIMEOUT_MS));
+
+	if (!tx_move(HIO_CLOUD_SPOOL_TX_IDLE, HIO_CLOUD_SPOOL_TX_OPEN, "begin")) {
+		return -EBUSY;
+	}
+
+	/* Only once the move is won: a begin that lost leaves the window */
+	m_exp_from = 0;
+	m_exp_to = 0;
+	m_exp_count = 0;
+	m_exp_frozen = false;
+	atomic_ptr_set(&m_tx_owner, (atomic_ptr_val_t)owner);
+
+	k_work_reschedule(&m_tx_timeout, K_MSEC(TX_TIMEOUT_MS));
+
+	return 0;
+}
+
+int hio_cloud_spool_tx_rollback(const void *owner)
+{
+	switch (hio_cloud_spool_tx_get(NULL)) {
+	case HIO_CLOUD_SPOOL_TX_OPEN:
+		if (atomic_ptr_get(&m_tx_owner) != owner) {
+			return -EBUSY;
+		}
+
+		/* Lost only to the timeout or the disconnect, which end it too */
+		tx_close("rollback");
+
+		return 0;
+
+	case HIO_CLOUD_SPOOL_TX_DELETING:
+	case HIO_CLOUD_SPOOL_TX_ERROR:
+		return -EPERM;
+
+	default:
+		return 0;
+	}
+}
+
+/* Stores the record of the window of a commit in DELETING. A failed
+ * hio_spool_mark_set() may have stored it all the same (an error after the
+ * commit of the file): the record read again decides.
+ *
+ * @retval 0  Stored: DELETING.
+ * @retval <0 The error of the set. The record is not the window: OPEN again,
+ *            with the timeout restarted. Nothing known about the record:
+ *            ERROR with the error as the result (a commit again deletes the
+ *            window, the next boot too when the record was stored). */
+static int tx_mark_set(void)
+{
+	hio_spool_id from;
+	hio_spool_id to;
+	uint32_t count;
+	int ret = hio_spool_mark_set(m_del_from, m_del_to, m_del_count);
+	int err;
+
+	if (!ret) {
+		return 0;
+	}
+
+	LOG_ERR("Call `hio_spool_mark_set` failed: %d", ret);
+
+	err = hio_spool_mark_get(&from, &to, &count);
+	if (!err && from == m_del_from && to == m_del_to && count == m_del_count) {
+		LOG_WRN("Record of the commit stored all the same");
+		return 0;
+	}
+
+	if (!err || err == -ENOENT) {
+		tx_move(HIO_CLOUD_SPOOL_TX_DELETING, HIO_CLOUD_SPOOL_TX_OPEN, "no record");
+		tx_restart_timeout();
+		return ret;
+	}
+
+	LOG_ERR("Call `hio_spool_mark_get` failed: %d", err);
+
+	atomic_set(&m_tx_result, ret);
+	tx_move(HIO_CLOUD_SPOOL_TX_DELETING, HIO_CLOUD_SPOOL_TX_ERROR, "record unknown");
+	k_work_cancel_delayable(&m_tx_timeout);
+
+	return ret;
+}
+
+int hio_cloud_spool_tx_commit(const void *owner)
+{
+	int ret;
+
+	switch (hio_cloud_spool_tx_get(NULL)) {
+	case HIO_CLOUD_SPOOL_TX_OPEN:
+		if (atomic_ptr_get(&m_tx_owner) != owner) {
+			return -EBUSY;
+		}
+
+		/* Lost only to the timeout or the disconnect */
+		if (!tx_move(HIO_CLOUD_SPOOL_TX_OPEN, HIO_CLOUD_SPOOL_TX_DELETING, "commit")) {
+			return -ENOENT;
+		}
+
+		m_del_from = m_exp_from;
+		m_del_to = m_exp_to;
+		m_del_count = m_exp_count;
+
+		ret = m_del_count ? tx_mark_set() : 0;
+		if (ret) {
+			return ret;
+		}
+
+		k_work_cancel_delayable(&m_tx_timeout);
+
+		return 0;
+
+	case HIO_CLOUD_SPOOL_TX_ERROR:
+		return tx_move(HIO_CLOUD_SPOOL_TX_ERROR, HIO_CLOUD_SPOOL_TX_DELETING,
+			       "commit again")
+			       ? 0
+			       : -ENOENT;
+
+	default:
+		return -ENOENT;
+	}
+}
+
+void hio_cloud_spool_tx_run(void)
+{
+	if (atomic_get(&m_tx_state) != HIO_CLOUD_SPOOL_TX_DELETING) {
+		return;
+	}
+
+	/* An empty window has no record */
+	if (m_del_count) {
+		tx_delete_window(m_del_from, m_del_to, m_del_count, HIO_CLOUD_SPOOL_TX_ERROR);
+	} else {
+		tx_end(0, 0, HIO_CLOUD_SPOOL_TX_ERROR);
+	}
+}
+
+void hio_cloud_spool_tx_failed(int err)
+{
+	if (tx_move(HIO_CLOUD_SPOOL_TX_DELETING, HIO_CLOUD_SPOOL_TX_ERROR, "no delete")) {
+		atomic_set(&m_tx_result, err);
+	}
+}
+
+void hio_cloud_spool_tx_touch(const void *owner)
+{
+	if (tx_open_by(owner)) {
+		tx_restart_timeout();
+	}
+}
+
+void hio_cloud_spool_tx_exported(const void *owner, const hio_spool_id *after, hio_spool_id id,
+				 int err)
+{
+	if (!tx_open_by(owner) || m_exp_frozen) {
+		return;
+	}
+
+	if (err) {
+		m_exp_frozen = true;
+	} else if (!m_exp_count) {
+		m_exp_from = id;
+		m_exp_to = id;
+		m_exp_count = 1;
+	} else if (id > m_exp_to && (!after || *after <= m_exp_to)) {
+		/* Also a page that repeats the window goes on after it */
+		m_exp_to = id;
+		m_exp_count++;
+	}
+}
+
+void hio_cloud_spool_tx_disconnected(const void *owner)
+{
+	if (atomic_ptr_get(&m_tx_owner) == owner) {
+		tx_close("disconnect");
+	}
+}
+
+/* After a clear: nothing is left to export or to delete, so an open
+ * transaction ends, and one whose delete failed ends once the record of its
+ * commit is cleared (in DELETING meanwhile, so that no commit again runs
+ * along); a record not cleared leaves it in ERROR.
+ *
+ * @retval 0  Ended, or nothing to end.
+ * @retval <0 The error of hio_spool_mark_clear(): ERROR. */
+static int tx_cleared(void)
+{
+	if (tx_close("clear") ||
+	    !tx_move(HIO_CLOUD_SPOOL_TX_ERROR, HIO_CLOUD_SPOOL_TX_DELETING, "clear")) {
+		return 0;
+	}
+
+	int ret = hio_spool_mark_clear();
+
+	if (ret) {
+		LOG_ERR("Call `hio_spool_mark_clear` failed: %d", ret);
+		tx_move(HIO_CLOUD_SPOOL_TX_DELETING, HIO_CLOUD_SPOOL_TX_ERROR,
+			"record not cleared");
+		return ret;
+	}
+
+	tx_move(HIO_CLOUD_SPOOL_TX_DELETING, HIO_CLOUD_SPOOL_TX_IDLE, "clear");
+
+	return 0;
+}
+
+#if defined(CONFIG_ZTEST)
+void hio_cloud_spool_tx_test_set(enum hio_cloud_spool_tx state)
+{
+	/* The timeout stays scheduled: it acts on OPEN only */
+	atomic_set(&m_tx_state, state);
+	atomic_set(&m_tx_result, 0);
+}
+
+void hio_cloud_spool_tx_test_window(hio_spool_id *from, hio_spool_id *to, uint32_t *count)
+{
+	*from = m_exp_from;
+	*to = m_exp_to;
+	*count = m_exp_count;
+}
+#endif
+
 int hio_cloud_spool_delete(hio_spool_id id, k_timeout_t timeout)
 {
 	hio_spool_id other;
@@ -872,6 +1365,10 @@ int hio_cloud_spool_clear(k_timeout_t timeout)
 	}
 
 	hio_cloud_spool_unlock();
+
+	if (!ret) {
+		ret = tx_cleared();
+	}
 
 	return ret;
 }

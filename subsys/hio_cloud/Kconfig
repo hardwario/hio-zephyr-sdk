@@ -181,6 +181,17 @@ config HIO_CLOUD_SPOOL_DRAIN_MAX
 	  holds the cloud lock meanwhile, so another send or poll waits up to
 	  the transfer of the current message plus this time.
 
+config HIO_CLOUD_SPOOL_EXPORT_HOLD_TIMEOUT
+	int "Inactivity timeout of an export transaction [s]"
+	default 600
+	range 10 86400
+	help
+	  An export transaction (AT$SPOOL="begin") holds every send through
+	  the spool: its message is stored, nothing goes out. Without a begin
+	  or a page of the export (AT$SPOOL="export") of the instance that
+	  opened it for this long, the transaction ends as with a rollback:
+	  nothing is deleted and the sends go on.
+
 endif # HIO_CLOUD_SPOOL
 
 config AT_MONITOR_HEAP_SIZE
