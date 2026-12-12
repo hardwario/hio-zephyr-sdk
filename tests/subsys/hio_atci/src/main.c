@@ -140,6 +140,96 @@ static int err_action(const struct hio_atci *atci)
 HIO_ATCI_CMD_REGISTER(test_err, "$ERR", HIO_ATCI_CMD_ACL_FLAGS_NONE, err_action, NULL, NULL,
 		      NULL, "hio_atci_error probe");
 
+/* $DEFER: defers defer_fn() with hio_atci_defer(), which prints a line after
+ * the response. Every call of hio_atci_defer() and of defer_fn() is
+ * recorded. */
+static struct {
+	int ret_null;   /* hio_atci_defer() with no function, from the handler */
+	int ret;        /* hio_atci_defer() of defer_fn() */
+	int ret_second; /* hio_atci_defer() of defer_fn_second() */
+	int ret_in_fn;  /* hio_atci_defer() from defer_fn() */
+	int calls;
+	int second_calls;
+	const struct hio_atci *atci;
+	void *user_data;
+	char seen[256]; /* TX capture when defer_fn() starts */
+	bool wait;      /* defer_fn() waits for m_defer_go */
+	int wait_ret;
+	int handler_ret;     /* returned by the handler */
+	bool urc_in_handler; /* the handler broadcasts @IN_HANDLER */
+	bool urc_in_fn;      /* defer_fn() broadcasts @IN_FN */
+} m_defer;
+
+static K_SEM_DEFINE(m_defer_started, 0, 1);
+static K_SEM_DEFINE(m_defer_go, 0, 1);
+
+static void defer_fn(const struct hio_atci *atci, void *user_data)
+{
+	m_defer.calls++;
+	m_defer.atci = atci;
+	m_defer.user_data = user_data;
+	mock_tx_snapshot(m_defer.seen, sizeof(m_defer.seen));
+	m_defer.ret_in_fn = hio_atci_defer(atci, defer_fn, NULL);
+
+	if (m_defer.wait) {
+		k_sem_give(&m_defer_started);
+		/* Bounded: a broadcast blocked by the ATCI thread shows as a
+		 * timeout instead of a hang */
+		m_defer.wait_ret = k_sem_take(&m_defer_go, K_MSEC(500));
+	}
+
+	if (m_defer.urc_in_fn) {
+		hio_atci_broadcast("@IN_FN");
+	}
+
+	hio_atci_printfln(atci, "$DEFER: done");
+}
+
+static void defer_fn_second(const struct hio_atci *atci, void *user_data)
+{
+	ARG_UNUSED(atci);
+	ARG_UNUSED(user_data);
+	m_defer.second_calls++;
+}
+
+static int defer_action(const struct hio_atci *atci)
+{
+	m_defer.ret_null = hio_atci_defer(atci, NULL, NULL);
+	m_defer.ret = hio_atci_defer(atci, defer_fn, &m_defer);
+	m_defer.ret_second = hio_atci_defer(atci, defer_fn_second, NULL);
+	hio_atci_printfln(atci, "$DEFER: queued");
+
+	if (m_defer.urc_in_handler) {
+		hio_atci_broadcast("@IN_HANDLER");
+	}
+
+	return m_defer.handler_ret;
+}
+HIO_ATCI_CMD_REGISTER(test_defer, "$DEFER", HIO_ATCI_CMD_ACL_FLAGS_NONE, defer_action, NULL,
+		      NULL, NULL, "deferred function");
+
+/* A second instance on the mock backend, never initialized: only its backend
+ * event is faked, to tell the instances apart in the disable listener */
+HIO_ATCI_DEFINE(test_atci_other, &mock_backend, 256, 100);
+
+/* Two disable listeners, each recording its calls */
+static int m_disabled_calls[2];
+static const struct hio_atci *m_disabled_atci[2];
+
+static void on_disabled_a(const struct hio_atci *atci)
+{
+	m_disabled_calls[0]++;
+	m_disabled_atci[0] = atci;
+}
+HIO_ATCI_DISABLE_LISTENER_DEFINE(test_listener_a, on_disabled_a);
+
+static void on_disabled_b(const struct hio_atci *atci)
+{
+	m_disabled_calls[1]++;
+	m_disabled_atci[1] = atci;
+}
+HIO_ATCI_DISABLE_LISTENER_DEFINE(test_listener_b, on_disabled_b);
+
 /* Auth callback mirroring hio_atci_login: gate flagged commands on the
  * per-instance session state. */
 static int auth_check_like_login(const struct hio_atci *atci, const struct hio_atci_cmd *cmd,
@@ -202,6 +292,13 @@ static void test_before(void *fixture)
 	m_t_read_calls = 0;
 	m_t_test_calls = 0;
 	m_t_set_arg[0] = '\0';
+
+	memset(&m_defer, 0, sizeof(m_defer));
+	k_sem_reset(&m_defer_started);
+	k_sem_reset(&m_defer_go);
+
+	memset(m_disabled_calls, 0, sizeof(m_disabled_calls));
+	memset(m_disabled_atci, 0, sizeof(m_disabled_atci));
 }
 
 ZTEST_SUITE(hio_atci, NULL, suite_setup, test_before, NULL, NULL);
@@ -571,4 +668,199 @@ ZTEST(hio_atci, test_status_after_hio_atci_error)
 	bool seen = mock_tx_wait_for("ERROR: \"CRC mismatch\"\t", WAIT_DEFAULT);
 	test_atci.ctx->crc_mode = 0;
 	zassert_true(seen, "bad CRC: no status after error");
+}
+
+/* Run AT$DEFER (plus `extra` in the same input) and wait for `last` */
+static void run_defer(const char *extra, const char *last)
+{
+	char input[64];
+
+	snprintf(input, sizeof(input), "AT$DEFER\n%s", extra);
+	mock_feed(input);
+	zassert_true(mock_tx_wait_for(last, WAIT_DEFAULT), "no '%s'", last);
+}
+
+/* 15. A deferred function runs once on the ATCI thread, after the complete
+ *     response, and may print after it. */
+ZTEST(hio_atci, test_defer_runs_once_after_response)
+{
+	char snap[256];
+
+	run_defer("", "$DEFER: done\r\n");
+
+	zassert_ok(m_defer.ret);
+	zassert_equal(m_defer.calls, 1);
+	zassert_equal_ptr(m_defer.atci, &test_atci);
+	zassert_equal_ptr(m_defer.user_data, &m_defer);
+	zassert_str_equal(m_defer.seen, "$DEFER: queued\r\nOK\r\n",
+			  "ran before the response was complete: '%s'", m_defer.seen);
+
+	mock_tx_snapshot(snap, sizeof(snap));
+	zassert_str_equal(snap, "$DEFER: queued\r\nOK\r\n$DEFER: done\r\n", "output: '%s'", snap);
+
+	/* Not again with the next command */
+	mock_tx_reset();
+	mock_feed("AT\n");
+	zassert_true(mock_tx_wait_for("OK\r\n", WAIT_DEFAULT));
+	zassert_equal(m_defer.calls, 1);
+}
+
+/* 16. One deferred function per command; no function is -EINVAL. */
+ZTEST(hio_atci, test_defer_second_ebusy)
+{
+	run_defer("", "$DEFER: done\r\n");
+
+	zassert_equal(m_defer.ret_null, -EINVAL);
+	zassert_equal(m_defer.ret_second, -EBUSY);
+	zassert_equal(m_defer.second_calls, 0);
+	zassert_equal(m_defer.calls, 1);
+}
+
+/* 17. hio_atci_defer() outside a command handler of the instance: from the
+ *     deferred function, from another thread while the instance is idle and
+ *     while it runs a command. */
+ZTEST(hio_atci, test_defer_outside_handler_einval)
+{
+	run_defer("", "$DEFER: done\r\n");
+	zassert_equal(m_defer.ret_in_fn, -EINVAL);
+
+	zassert_equal(hio_atci_defer(&test_atci, defer_fn_second, NULL), -EINVAL);
+	zassert_equal(hio_atci_defer(NULL, defer_fn_second, NULL), -EINVAL);
+
+	/* The handler of $SLOW sleeps with the command in progress */
+	mock_tx_reset();
+	mock_feed("AT$SLOW\n");
+	zassert_true(mock_tx_wait_for("$SLOW: ", WAIT_DEFAULT), "handler did not start");
+	zassert_equal(hio_atci_defer(&test_atci, defer_fn_second, NULL), -EINVAL);
+	zassert_true(mock_tx_wait_for("OK\r\n", WAIT_DEFAULT));
+
+	/* Nothing was deferred by the refused calls */
+	mock_tx_reset();
+	mock_feed("AT\n");
+	zassert_true(mock_tx_wait_for("OK\r\n", WAIT_DEFAULT));
+	zassert_equal(m_defer.calls, 1);
+	zassert_equal(m_defer.second_calls, 0);
+}
+
+/* 18. While the deferred function runs, a broadcast from another thread is not
+ *     blocked by the ATCI thread and comes out right away. */
+ZTEST(hio_atci, test_defer_broadcast_not_blocked)
+{
+	char snap[256];
+
+	m_defer.wait = true;
+	mock_feed("AT$DEFER\n");
+	zassert_ok(k_sem_take(&m_defer_started, K_MSEC(WAIT_DEFAULT)), "not started");
+
+	zassert_ok(hio_atci_broadcast("@DURING"));
+	k_sem_give(&m_defer_go);
+
+	zassert_true(mock_tx_wait_for("$DEFER: done\r\n", WAIT_DEFAULT));
+	zassert_ok(m_defer.wait_ret, "the broadcast waited for the deferred function");
+
+	mock_tx_snapshot(snap, sizeof(snap));
+	zassert_str_equal(snap, "$DEFER: queued\r\nOK\r\n@DURING\r\n$DEFER: done\r\n",
+			  "output: '%s'", snap);
+}
+
+/* 19. Input received with the deferring command is processed after the
+ *     deferred function, without more input. */
+ZTEST(hio_atci, test_defer_runs_before_next_command)
+{
+	char snap[256];
+
+	run_defer("AT+T\n", "+T: action\r\nOK\r\n");
+
+	mock_tx_snapshot(snap, sizeof(snap));
+	zassert_str_equal(snap, "$DEFER: queued\r\nOK\r\n$DEFER: done\r\n+T: action\r\nOK\r\n",
+			  "output: '%s'", snap);
+	zassert_equal(m_defer.calls, 1);
+	zassert_equal(m_t_action_calls, 1);
+}
+
+/* 20. Disable listeners hear HIO_ATCI_BACKEND_EVT_DISABLED, with the instance
+ *     whose backend reported it, and no other event. */
+ZTEST(hio_atci, test_disable_listener)
+{
+	/* RX_RDY, then TX_RDY */
+	mock_feed("AT\n");
+	zassert_true(mock_tx_wait_for("OK\r\n", WAIT_DEFAULT));
+	m_mock.handler(HIO_ATCI_BACKEND_EVT_TX_RDY, m_mock.handler_ctx);
+	zassert_equal(m_disabled_calls[0], 0);
+	zassert_equal(m_disabled_calls[1], 0);
+
+	m_mock.handler(HIO_ATCI_BACKEND_EVT_DISABLED, m_mock.handler_ctx);
+	zassert_equal(m_disabled_calls[0], 1);
+	zassert_equal(m_disabled_calls[1], 1);
+	zassert_equal_ptr(m_disabled_atci[0], &test_atci);
+	zassert_equal_ptr(m_disabled_atci[1], &test_atci);
+
+	/* The other instance, as its backend would pass it back */
+	m_mock.handler(HIO_ATCI_BACKEND_EVT_DISABLED, (void *)&test_atci_other);
+	zassert_equal(m_disabled_calls[0], 2);
+	zassert_equal_ptr(m_disabled_atci[0], &test_atci_other);
+	zassert_equal_ptr(m_disabled_atci[1], &test_atci_other);
+}
+
+/* 21. The deferred function runs also when the handler fails after the
+ *     defer. */
+ZTEST(hio_atci, test_defer_handler_error_still_runs)
+{
+	char snap[256];
+
+	m_defer.handler_ret = -EINVAL;
+	run_defer("", "$DEFER: done\r\n");
+
+	mock_tx_snapshot(snap, sizeof(snap));
+	zassert_str_equal(snap, "$DEFER: queued\r\nERROR: \"Invalid argument\"\r\n$DEFER: done\r\n",
+			  "output: '%s'", snap);
+	zassert_equal(m_defer.calls, 1);
+}
+
+/* 22. A URC the deferring handler broadcast comes out before the deferred
+ *     function runs. */
+ZTEST(hio_atci, test_defer_after_handler_urc)
+{
+	m_defer.urc_in_handler = true;
+	run_defer("", "$DEFER: done\r\n");
+
+	zassert_str_equal(m_defer.seen, "$DEFER: queued\r\nOK\r\n@IN_HANDLER\r\n",
+			  "seen by the deferred function: '%s'", m_defer.seen);
+}
+
+/* 23. CRC mode: the response carries its CRC, a URC of the deferred function
+ *     its own, its plain output none, and the next command's CRC does not
+ *     include that output. */
+ZTEST(hio_atci, test_defer_crc_mode)
+{
+	static const char resp[] = "$DEFER: queued\r\nOK";
+	char cmd[64];
+	char want[160];
+	char snap[256];
+
+	test_atci.ctx->crc_mode = 1;
+	m_defer.urc_in_fn = true;
+
+	build_crc_cmd(cmd, sizeof(cmd), "AT$DEFER");
+	strcat(cmd, "\n");
+	mock_feed(cmd);
+	zassert_true(mock_tx_wait_for("$DEFER: done\r\n", WAIT_DEFAULT));
+
+	snprintf(want, sizeof(want), "%s\t%08X\r\n@IN_FN\t%08X\r\n$DEFER: done\r\n", resp,
+		 crc32_ieee_update(0, (const uint8_t *)resp, strlen(resp)),
+		 crc32_ieee_update(0, (const uint8_t *)"@IN_FN", 6));
+	mock_tx_snapshot(snap, sizeof(snap));
+	zassert_str_equal(snap, want, "output: '%s'", snap);
+
+	snprintf(want, sizeof(want), "OK\t%08X\r\n",
+		 crc32_ieee_update(0, (const uint8_t *)"OK", 2));
+	mock_tx_reset();
+	build_crc_cmd(cmd, sizeof(cmd), "AT");
+	strcat(cmd, "\n");
+	mock_feed(cmd);
+	bool seen = mock_tx_wait_for(want, WAIT_DEFAULT);
+
+	mock_tx_snapshot(snap, sizeof(snap));
+	test_atci.ctx->crc_mode = 0;
+	zassert_true(seen, "next response: '%s'", snap);
 }

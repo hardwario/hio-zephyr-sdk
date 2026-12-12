@@ -66,24 +66,30 @@ static void cmd_buffer_clear(const struct hio_atci *atci)
 	atci->ctx->cmd_buff_len = 0;
 }
 
+/* The backend passes back the instance given to its init() as `ctx` */
 static void backend_evt_handler(enum hio_atci_backend_evt evt, void *ctx)
 {
+	const struct hio_atci *atci = ctx;
 
 	switch (evt) {
 	case HIO_ATCI_BACKEND_EVT_RX_RDY:
-		k_event_post(&((struct hio_atci_ctx *)ctx)->event, EVENT_RX);
+		k_event_post(&atci->ctx->event, EVENT_RX);
 		break;
 	case HIO_ATCI_BACKEND_EVT_TX_RDY:
-		k_event_post(&((struct hio_atci_ctx *)ctx)->event, EVENT_TXDONE);
+		k_event_post(&atci->ctx->event, EVENT_TXDONE);
 		break;
-	case HIO_ATCI_BACKEND_EVT_DISABLED: {
-		struct hio_atci_ctx *atci_ctx = (struct hio_atci_ctx *)ctx;
+	case HIO_ATCI_BACKEND_EVT_DISABLED:
 		/* Session ended: drop authentication and any partial input. */
-		atci_ctx->authenticated = false;
-		atci_ctx->cmd_buff_len = 0;
-		atci_ctx->cmd_buff[0] = '\0';
+		atci->ctx->authenticated = false;
+		atci->ctx->cmd_buff_len = 0;
+		atci->ctx->cmd_buff[0] = '\0';
+
+		/* In the context of the backend, see
+		 * HIO_ATCI_DISABLE_LISTENER_DEFINE() */
+		STRUCT_SECTION_FOREACH(hio_atci_disable_listener, listener) {
+			listener->cb(atci);
+		}
 		break;
-	}
 	default:
 		LOG_ERR("Unknown event %d", evt);
 		break;
@@ -450,7 +456,33 @@ static void process_rx(const struct hio_atci *atci)
 		}
 
 		process_ch(atci, ch);
+
+		/* The deferred function runs before the next command (the
+		 * rest of the input stays in the backend, see defer_run()) */
+		if (atci->ctx->defer_fn) {
+			return;
+		}
 	}
+}
+
+/* Run the function a command deferred (hio_atci_defer()), on the ATCI thread
+ * without wr_mtx, so that other threads can print meanwhile */
+static void defer_run(const struct hio_atci *atci)
+{
+	hio_atci_defer_fn fn = atci->ctx->defer_fn;
+	void *user_data = atci->ctx->defer_user_data;
+
+	if (!fn) {
+		return;
+	}
+
+	atci->ctx->defer_fn = NULL;
+
+	fn(atci, user_data);
+
+	/* process_rx() stopped after the command - the input left in the
+	 * backend may not get another RX event */
+	k_event_post(&atci->ctx->event, EVENT_RX);
 }
 
 /* RX, log messages and kill are signalled by events, periodic wake-ups are
@@ -542,6 +574,8 @@ static void atci_thread(void *atci_handle, void *arg_log_backend, void *arg_log_
 #endif
 
 		k_mutex_unlock(&atci->ctx->wr_mtx);
+
+		defer_run(atci);
 	}
 }
 
@@ -563,7 +597,7 @@ int hio_atci_init(const struct hio_atci *atci, const void *backend_config, bool 
 
 	int ret;
 	ret = atci->backend->api->init(atci->backend, backend_config, backend_evt_handler,
-				       (void *)atci->ctx);
+				       (void *)atci);
 	if (ret) {
 		LOG_ERR("ATCI backend init failed %d", ret);
 		return ret;
@@ -769,6 +803,24 @@ int hio_atci_broadcastf(const char *fmt, ...)
 
 		k_mutex_unlock(&atci->ctx->wr_mtx);
 	}
+	return 0;
+}
+
+int hio_atci_defer(const struct hio_atci *atci, hio_atci_defer_fn fn, void *user_data)
+{
+	/* Only the ATCI thread of the instance touches defer_fn, and only
+	 * while it processes a command - no lock needed */
+	if (!atci || !fn || k_current_get() != atci->thread || !atci->ctx->cmd_processing) {
+		return -EINVAL;
+	}
+
+	if (atci->ctx->defer_fn) {
+		return -EBUSY;
+	}
+
+	atci->ctx->defer_fn = fn;
+	atci->ctx->defer_user_data = user_data;
+
 	return 0;
 }
 

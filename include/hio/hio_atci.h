@@ -150,6 +150,11 @@ struct hio_atci_backend {
 	void *ctx;                              /**< Backend-specific context. */
 };
 
+struct hio_atci;
+
+/** @brief Function deferred by a command handler, see hio_atci_defer(). */
+typedef void (*hio_atci_defer_fn)(const struct hio_atci *atci, void *user_data);
+
 /** @brief Internal context of an ATCI instance. */
 struct hio_atci_ctx {
 	enum hio_atci_state state;
@@ -170,6 +175,8 @@ struct hio_atci_ctx {
 	char urc_buff[CONFIG_HIO_ATCI_URC_BUFF_SIZE]; /**< Deferred URC messages (NUL separated). */
 	uint16_t urc_buff_len; /**< Used bytes in urc_buff. */
 	bool authenticated;  /**< Session authentication state (cleared on disconnect). */
+	hio_atci_defer_fn defer_fn; /**< Run after the response (hio_atci_defer()). */
+	void *defer_user_data;      /**< Argument of defer_fn. */
 };
 
 /** @brief ATCI instance definition. */
@@ -217,6 +224,36 @@ struct hio_atci_cmd {
 		.read = _read,                                                                     \
 		.test = _test,                                                                     \
 		.hint = _hint,                                                                     \
+	}
+
+/** @brief Listener of the end of a session, see HIO_ATCI_DISABLE_LISTENER_DEFINE(). */
+struct hio_atci_disable_listener {
+	void (*cb)(const struct hio_atci *atci); /**< Called with the disabled instance. */
+};
+
+/**
+ * @brief Define a listener of the end of a session of any ATCI instance.
+ *
+ * @p _cb is called with the instance whose backend reported
+ * HIO_ATCI_BACKEND_EVT_DISABLED (e.g. the cable detect of the UART backend saw
+ * a disconnect), after the session state of the instance (authentication,
+ * partial input) is cleared, and not on any other backend event. The listener
+ * is in ROM (an iterable section): it needs no registration and hears every
+ * disconnect from the boot on.
+ *
+ * @p _cb runs in the context of the backend that reports the event: the UART
+ * backend with a detect GPIO calls it from the system work queue while it
+ * holds its own mutex, which every write to the instance takes. @p _cb must
+ * therefore not block, take a lock, print (hio_atci_print*(),
+ * hio_atci_broadcast*()) or call a `_sync` work API: only atomics and
+ * non-blocking calls such as k_work_cancel_delayable() or k_work_submit().
+ *
+ * @param[in] _name Symbol name of the listener.
+ * @param[in] _cb   Function called with the disabled instance.
+ */
+#define HIO_ATCI_DISABLE_LISTENER_DEFINE(_name, _cb)                                               \
+	static const STRUCT_SECTION_ITERABLE(hio_atci_disable_listener, _name) = {                 \
+		.cb = _cb,                                                                         \
 	}
 
 #if defined(CONFIG_HIO_ATCI_LOG_BACKEND)
@@ -396,6 +433,37 @@ int hio_atci_broadcast(const char *str);
  * @param[in] ... Additional arguments for formatting.
  */
 int hio_atci_broadcastf(const char *fmt, ...);
+
+/**
+ * @brief Run @p fn on the ATCI thread once the current command is answered.
+ *
+ * For a long operation a command starts but does not wait for: the command
+ * answers right away and the ATCI thread calls `fn(atci, user_data)` once,
+ * after the final result of the command (and the URCs it deferred) is written
+ * and the output mutex of the instance is released, whatever the handler
+ * returns. While @p fn runs, hio_atci_broadcast*() from other threads is not
+ * blocked, and @p fn itself may print (hio_atci_print*(); in CRC mode only a
+ * URC via hio_atci_broadcast*() gets a CRC, as outside of a command).
+ *
+ * The ATCI thread of the instance runs nothing else meanwhile: no command
+ * (input that comes then waits in the receive buffer of the backend, which
+ * may overflow), no backend update and no modem trace polling, and it does not
+ * drain the log messages of the instance (its log buffer overwrites the oldest
+ * ones, dropped silently). Input received after the command before @p fn
+ * starts is processed only after @p fn returns. @p fn cannot defer a
+ * continuation (hio_atci_defer() from it gives -EINVAL).
+ *
+ * @param[in] atci      The instance running the command (the argument of the
+ *                      handler).
+ * @param[in] fn        Function to run.
+ * @param[in] user_data Argument of @p fn.
+ *
+ * @retval 0 @p fn will run once.
+ * @retval -EINVAL @p atci or @p fn is NULL, or the call is not from a command
+ *                 handler of @p atci (on its ATCI thread), e.g. from @p fn.
+ * @retval -EBUSY the command already deferred a function.
+ */
+int hio_atci_defer(const struct hio_atci *atci, hio_atci_defer_fn fn, void *user_data);
 
 /**
  * @brief Get a temporary buffer for ATCI operations.
