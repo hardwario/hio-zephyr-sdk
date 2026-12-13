@@ -281,7 +281,38 @@ enum hio_cloud_spool_tx {
  * delete. */
 enum hio_cloud_spool_tx hio_cloud_spool_tx_get(int *result);
 
-/* The name of @p state, as AT$SPOOL="state" prints it and the log shows it */
+/* Snapshot of the export transaction for AT$SPOOL?: the state and the window
+ * of the transaction as the AT command reports them (see
+ * hio_cloud_spool_tx_info_get()) */
+struct hio_cloud_spool_tx_info {
+	enum hio_cloud_spool_tx state;
+	/* The window (count lines from first to last): the current one in OPEN,
+	 * the one being deleted in DELETING and ERROR, the one of the last
+	 * commit since the boot in IDLE (0 when none), 0 in BOOT */
+	uint32_t count;
+	hio_spool_id first;
+	hio_spool_id last;
+	/* A marker froze the window (OPEN only) */
+	bool frozen;
+	/* The messages the running (DELETING), failed (ERROR) or last (IDLE)
+	 * delete run deleted; 0 in OPEN and BOOT */
+	uint32_t deleted;
+	/* The error of the last commit in IDLE and ERROR, else 0 */
+	int err;
+};
+
+/* Fills @p info. The state is read first. The window of DELETING, ERROR and
+ * IDLE (m_del_*) is set with the move to DELETING (the boot completion
+ * before it) and stays until the next commit: a reader that saw one of these
+ * states reads it stable (a commit of the owner sets it right after its move,
+ * before it returns, so for the owner's own thread the DELETING it sees has
+ * it already). The window of OPEN is touched only
+ * from the thread of the owner: it is consistent when read from that
+ * instance's thread (one ATCI instance is assumed, as for the owner of the
+ * transaction). */
+void hio_cloud_spool_tx_info_get(struct hio_cloud_spool_tx_info *info);
+
+/* The name of @p state, as AT$SPOOL? prints it and the log shows it */
 static inline const char *hio_cloud_spool_tx_name(enum hio_cloud_spool_tx state)
 {
 	switch (state) {
@@ -414,6 +445,10 @@ void hio_cloud_spool_tx_disconnected(const void *owner);
 #if defined(CONFIG_ZTEST)
 /* Sets the state and clears the result of the last commit, for the tests */
 void hio_cloud_spool_tx_test_set(enum hio_cloud_spool_tx state);
+
+/* Forgets the window and the delete progress of the last commit, as after a
+ * boot without one, for the tests */
+void hio_cloud_spool_tx_test_forget(void);
 
 /* The window of the transaction, for the tests */
 void hio_cloud_spool_tx_test_window(hio_spool_id *from, hio_spool_id *to, uint32_t *count);

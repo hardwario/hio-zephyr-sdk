@@ -186,13 +186,9 @@ int hio_cloud_spool_fake(int count, k_timeout_t timeout)
 	return g_stub.ret;
 }
 
-enum hio_cloud_spool_tx hio_cloud_spool_tx_get(int *result)
+void hio_cloud_spool_tx_info_get(struct hio_cloud_spool_tx_info *info)
 {
-	if (result) {
-		*result = g_stub.tx_result;
-	}
-
-	return g_stub.tx_state;
+	*info = g_stub.tx_info;
 }
 
 int hio_cloud_spool_tx_begin(const void *owner)

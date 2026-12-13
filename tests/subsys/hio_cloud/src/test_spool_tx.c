@@ -251,6 +251,7 @@ static void before(void *fixture)
 	m_mode = g_hio_cloud_config.spool_mode;
 	memset(&m_ctx, 0, sizeof(m_ctx));
 	hio_cloud_spool_tx_test_set(HIO_CLOUD_SPOOL_TX_IDLE);
+	hio_cloud_spool_tx_test_forget();
 	m_notify_n = 0;
 	m_notify_probe = false;
 	m_notify_page = false;
@@ -1731,4 +1732,241 @@ ZTEST(hio_cloud_spool_tx, test_boot_completion_at_init)
 	zassert_false(g_boot_mark_set);
 	zassert_equal(g_boot_state, HIO_CLOUD_SPOOL_TX_IDLE);
 	zassert_equal(g_boot_result, 2);
+}
+
+/* ---- The snapshot of AT$SPOOL? ---- */
+
+static void assert_info(enum hio_cloud_spool_tx state, uint32_t count, hio_spool_id first,
+			hio_spool_id last, bool frozen, uint32_t deleted, int err)
+{
+	struct hio_cloud_spool_tx_info info;
+
+	/* Not zeroed: every field is set */
+	memset(&info, 0xff, sizeof(info));
+	hio_cloud_spool_tx_info_get(&info);
+
+	zassert_equal(info.state, state, "state %d, expected %d", info.state, state);
+	zassert_equal(info.count, count, "count %u, expected %u", info.count, count);
+	zassert_equal(info.first, first, "first %llu, expected %llu", info.first, first);
+	zassert_equal(info.last, last, "last %llu, expected %llu", info.last, last);
+	zassert_equal(info.frozen, frozen, "frozen %d", info.frozen);
+	zassert_equal(info.deleted, deleted, "deleted %u, expected %u", info.deleted, deleted);
+	zassert_equal(info.err, err, "err %d, expected %d", info.err, err);
+}
+
+/* The info seen by each delete (before it), and the error of the delete
+ * number m_info_fail (-1: none) */
+#define INFO_MAX 8
+static struct hio_cloud_spool_tx_info m_info[INFO_MAX];
+static int m_info_fail;
+
+static int info_hook(enum fake_spool_fn fn, hio_spool_id id)
+{
+	if (fn == FAKE_SPOOL_DELETE && m_deletes < INFO_MAX) {
+		hio_cloud_spool_tx_info_get(&m_info[m_deletes]);
+
+		if (m_deletes == m_info_fail) {
+			m_deletes++;
+			return -EIO;
+		}
+	}
+
+	return delete_hook(fn, id);
+}
+
+/* Idle without a commit since the boot, BOOT, and OPEN with an empty window,
+ * with a window, and frozen by a marker (a rollback ends it: IDLE shows no
+ * window of the export) */
+ZTEST(hio_cloud_spool_tx, test_info_idle_boot_open)
+{
+	hio_spool_id ids[3];
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_msg();
+	}
+
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 0, 0, 0, false, 0, 0);
+
+	enter_state(HIO_CLOUD_SPOOL_TX_BOOT);
+	assert_info(HIO_CLOUD_SPOOL_TX_BOOT, 0, 0, 0, false, 0, 0);
+	hio_cloud_spool_tx_test_set(HIO_CLOUD_SPOOL_TX_IDLE);
+
+	enter_state(HIO_CLOUD_SPOOL_TX_OPEN);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 0, 0, 0, false, 0, 0);
+
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[0], 0);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 1, ids[0], ids[0], false, 0, 0);
+
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[1], 0);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 2, ids[0], ids[1], false, 0, 0);
+
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[2], -EBADMSG);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 2, ids[0], ids[1], true, 0, 0);
+
+	/* A new transaction: the window of the old one is gone */
+	zassert_ok(hio_cloud_spool_tx_rollback(&m_owner));
+	enter_state(HIO_CLOUD_SPOOL_TX_OPEN);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 0, 0, 0, false, 0, 0);
+}
+
+/* A commit: DELETING shows the window and the progress of the delete (its
+ * count after each message, never the frozen flag), IDLE the window and the
+ * count of the last run, with no error; a frozen window of OPEN is not
+ * frozen at the commit */
+ZTEST(hio_cloud_spool_tx, test_info_commit)
+{
+	hio_spool_id ids[4];
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_msg();
+	}
+
+	enter_state(HIO_CLOUD_SPOOL_TX_OPEN);
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[0], 0);
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[1], 0);
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[2], 0);
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[3], -EBADMSG);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 3, ids[0], ids[2], true, 0, 0);
+
+	zassert_ok(hio_cloud_spool_tx_commit(&m_owner));
+	assert_info(HIO_CLOUD_SPOOL_TX_DELETING, 3, ids[0], ids[2], false, 0, 0);
+
+	m_info_fail = -1;
+	g_fake_spool.id_hook = info_hook;
+	hio_cloud_spool_tx_run();
+
+	zassert_equal(m_deletes, 3);
+
+	for (int i = 0; i < 3; i++) {
+		zassert_equal(m_info[i].state, HIO_CLOUD_SPOOL_TX_DELETING);
+		zassert_equal(m_info[i].count, 3);
+		zassert_equal(m_info[i].first, ids[0]);
+		zassert_equal(m_info[i].last, ids[2]);
+		zassert_false(m_info[i].frozen);
+		zassert_equal(m_info[i].deleted, i, "delete %d saw %u", i, m_info[i].deleted);
+		zassert_equal(m_info[i].err, 0);
+	}
+
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 3, ids[0], ids[2], false, 3, 0);
+
+	/* A rollback of a later transaction keeps the last commit */
+	enter_state(HIO_CLOUD_SPOOL_TX_OPEN);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 0, 0, 0, false, 0, 0);
+	zassert_ok(hio_cloud_spool_tx_rollback(&m_owner));
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 3, ids[0], ids[2], false, 3, 0);
+}
+
+/* A failed delete: ERROR shows the window, the messages deleted before the
+ * error and the error; a commit again counts only its own deletes (not the
+ * ones of the failed run), then IDLE shows them; a later commit of an empty
+ * window resets the count */
+ZTEST(hio_cloud_spool_tx, test_info_error_commit_again)
+{
+	hio_spool_id ids[5];
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_msg();
+	}
+
+	export_window(ids, 0, 4);
+	zassert_ok(hio_cloud_spool_tx_commit(&m_owner));
+
+	/* The third delete fails: two deleted before it */
+	m_info_fail = 2;
+	g_fake_spool.id_hook = info_hook;
+	hio_cloud_spool_tx_run();
+
+	assert_info(HIO_CLOUD_SPOOL_TX_ERROR, 5, ids[0], ids[4], false, 2, -EIO);
+
+	/* A commit again: DELETING at once with the new run's own count */
+	zassert_ok(hio_cloud_spool_tx_commit(&m_other));
+	m_deletes = 0;
+	m_info_fail = -1;
+	hio_cloud_spool_tx_run();
+
+	/* Its first delete saw 0, not the 2 of the failed run */
+	zassert_equal(m_info[0].state, HIO_CLOUD_SPOOL_TX_DELETING);
+	zassert_equal(m_info[0].deleted, 0, "saw %u", m_info[0].deleted);
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 5, ids[0], ids[4], false, 3, 0);
+
+	/* An empty commit: no delete run, the count of the last run is 0 */
+	enter_state(HIO_CLOUD_SPOOL_TX_OPEN);
+	zassert_ok(hio_cloud_spool_tx_commit(&m_owner));
+	hio_cloud_spool_tx_run();
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 0, 0, 0, false, 0, 0);
+}
+
+/* The completion at the boot: the window of the record (not zeros) and its
+ * deletes show in IDLE afterwards, and DELETING saw them while it ran; a
+ * failed one shows its error and the deletes before it */
+ZTEST(hio_cloud_spool_tx, test_info_boot_completion)
+{
+	hio_spool_id ids[5];
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_msg();
+	}
+
+	zassert_ok(hio_spool_mark_set(ids[1], ids[3], 3));
+	enter_state(HIO_CLOUD_SPOOL_TX_BOOT);
+	m_info_fail = -1;
+	g_fake_spool.id_hook = info_hook;
+	hio_cloud_spool_tx_boot_done();
+
+	zassert_equal(m_info[0].state, HIO_CLOUD_SPOOL_TX_DELETING);
+	zassert_equal(m_info[0].count, 3);
+	zassert_equal(m_info[0].first, ids[1]);
+	zassert_equal(m_info[0].last, ids[3]);
+	zassert_equal(m_info[0].deleted, 0);
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 3, ids[1], ids[3], false, 3, 0);
+
+	/* A failed one at its second delete */
+	zassert_ok(hio_spool_mark_set(ids[0], ids[4], 2));
+	enter_state(HIO_CLOUD_SPOOL_TX_BOOT);
+	m_deletes = 0;
+	m_info_fail = 1;
+	hio_cloud_spool_tx_boot_done();
+
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 2, ids[0], ids[4], false, 1, -EIO);
+}
+
+/* A commit whose record fails to be stored (nothing stored, or another
+ * record) goes back to OPEN: no delete ran, so after the rollback IDLE shows
+ * the window and the deletes of the previous commit, not this attempt; a
+ * commit whose record is not read keeps its window (a commit again deletes it) */
+ZTEST(hio_cloud_spool_tx, test_info_commit_back_to_open)
+{
+	hio_spool_id ids[5];
+
+	for (int i = 0; i < ARRAY_SIZE(ids); i++) {
+		ids[i] = add_msg();
+	}
+
+	/* The previous commit: ids[0..1] deleted */
+	export_window(ids, 0, 1);
+	zassert_ok(hio_cloud_spool_tx_commit(&m_owner));
+	hio_cloud_spool_tx_run();
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 2, ids[0], ids[1], false, 2, 0);
+
+	/* The attempt over ids[2..4]: the set fails, no record */
+	enter_state(HIO_CLOUD_SPOOL_TX_OPEN);
+	for (int i = 2; i < 5; i++) {
+		hio_cloud_spool_tx_exported(&m_owner, i == 2 ? NULL : &ids[i - 1], ids[i], 0);
+	}
+
+	g_fake_spool.mark.set = false;
+	fake_spool_fail_next(FAKE_SPOOL_MARK_SET, -EIO);
+	zassert_equal(hio_cloud_spool_tx_commit(&m_owner), -EIO);
+	assert_info(HIO_CLOUD_SPOOL_TX_OPEN, 3, ids[2], ids[4], false, 0, 0);
+
+	zassert_ok(hio_cloud_spool_tx_rollback(&m_owner));
+	assert_info(HIO_CLOUD_SPOOL_TX_IDLE, 2, ids[0], ids[1], false, 2, 0);
+
+	/* The record not read: ERROR with the window of the attempt */
+	enter_state(HIO_CLOUD_SPOOL_TX_OPEN);
+	hio_cloud_spool_tx_exported(&m_owner, NULL, ids[2], 0);
+	fake_spool_fail_next(FAKE_SPOOL_MARK_SET, -EIO);
+	fake_spool_fail_next(FAKE_SPOOL_MARK_GET, -EIO);
+	zassert_equal(hio_cloud_spool_tx_commit(&m_owner), -EIO);
+	assert_info(HIO_CLOUD_SPOOL_TX_ERROR, 1, ids[2], ids[2], false, 2, -EIO);
 }

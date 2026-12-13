@@ -84,27 +84,119 @@ static void test_before(void *fixture)
 
 ZTEST_SUITE(hio_cloud_atci, NULL, suite_setup, test_before, NULL, NULL);
 
+/* The exact text of AT$SPOOL? with the OK: every argument a string literal */
+#define QUERY(state, count, size, export, ecount, first, last, frozen, deleted, err)               \
+	"$SPOOL: \"state\",\"" state "\"\r\n"                                                      \
+	"$SPOOL: \"count\"," count "\r\n"                                                          \
+	"$SPOOL: \"size\"," size "\r\n"                                                            \
+	"$SPOOL: \"export\",\"" export "\"\r\n"                                                    \
+	"$SPOOL: \"export-count\"," ecount "\r\n"                                                  \
+	"$SPOOL: \"export-first\"," first "\r\n"                                                   \
+	"$SPOOL: \"export-last\"," last "\r\n"                                                     \
+	"$SPOOL: \"export-frozen\"," frozen "\r\n"                                                 \
+	"$SPOOL: \"export-deleted\"," deleted "\r\n"                                               \
+	"$SPOOL: \"export-error\"," err "\r\n"                                                     \
+	"OK\r\n"
+
+static void tx_info_set(enum hio_cloud_spool_tx state, uint32_t count, hio_spool_id first,
+			hio_spool_id last, bool frozen, uint32_t deleted, int err)
+{
+	g_stub.tx_info = (struct hio_cloud_spool_tx_info){.state = state,
+							  .count = count,
+							  .first = first,
+							  .last = last,
+							  .frozen = frozen,
+							  .deleted = deleted,
+							  .err = err};
+}
+
+/* Idle, no commit since the boot */
 ZTEST(hio_cloud_atci, test_query)
 {
+	g_stub.count = 1681;
+	g_stub.size = -1;
+
+	at_expect("AT$SPOOL?", QUERY("ready", "1681", "-1", "idle", "0", "0", "0", "false", "0", "0"));
+
 	g_stub.count = 3;
 	g_stub.size = 10;
 
-	at_expect("AT$SPOOL?", "$SPOOL: 3,10\r\nOK\r\n");
+	at_expect("AT$SPOOL?", QUERY("ready", "3", "10", "idle", "0", "0", "0", "false", "0", "0"));
 }
 
-ZTEST(hio_cloud_atci, test_query_size_unlimited)
+/* ready (idle), held (any other state), off (size 0, wins over held) */
+ZTEST(hio_cloud_atci, test_query_state)
 {
-	g_stub.count = 3;
-	g_stub.size = -1;
+	g_stub.count = 2;
+	g_stub.size = 100;
 
-	at_expect("AT$SPOOL?", "$SPOOL: 3,-1\r\nOK\r\n");
+	tx_info_set(HIO_CLOUD_SPOOL_TX_BOOT, 0, 0, 0, false, 0, 0);
+	at_expect("AT$SPOOL?", QUERY("held", "2", "100", "boot", "0", "0", "0", "false", "0", "0"));
+
+	tx_info_set(HIO_CLOUD_SPOOL_TX_OPEN, 0, 0, 0, false, 0, 0);
+	at_expect("AT$SPOOL?", QUERY("held", "2", "100", "open", "0", "0", "0", "false", "0", "0"));
+
+	g_stub.size = 0;
+	at_expect("AT$SPOOL?", QUERY("off", "2", "0", "open", "0", "0", "0", "false", "0", "0"));
+
+	tx_info_set(HIO_CLOUD_SPOOL_TX_IDLE, 0, 0, 0, false, 0, 0);
+	at_expect("AT$SPOOL?", QUERY("off", "2", "0", "idle", "0", "0", "0", "false", "0", "0"));
 }
 
-ZTEST(hio_cloud_atci, test_query_error_numeric)
+/* The count failed: the key with an empty value, still OK */
+ZTEST(hio_cloud_atci, test_query_count_error)
 {
 	g_stub.count_ret = -EIO;
+	g_stub.size = 10;
 
-	at_expect("AT$SPOOL?", error_text(-EIO));
+	at_expect("AT$SPOOL?", QUERY("ready", "", "10", "idle", "0", "0", "0", "false", "0", "0"));
+}
+
+ZTEST(hio_cloud_atci, test_query_open)
+{
+	g_stub.count = 5;
+	g_stub.size = 10;
+
+	/* Before the first line */
+	tx_info_set(HIO_CLOUD_SPOOL_TX_OPEN, 0, 0, 0, false, 0, 0);
+	at_expect("AT$SPOOL?", QUERY("held", "5", "10", "open", "0", "0", "0", "false", "0", "0"));
+
+	tx_info_set(HIO_CLOUD_SPOOL_TX_OPEN, 64, 1797099337000ULL, 1797099341012ULL, false, 0, 0);
+	at_expect("AT$SPOOL?", QUERY("held", "5", "10", "open", "64", "1797099337000",
+				     "1797099341012", "false", "0", "0"));
+
+	tx_info_set(HIO_CLOUD_SPOOL_TX_OPEN, 64, 1797099337000ULL, 1797099341012ULL, true, 0, 0);
+	at_expect("AT$SPOOL?", QUERY("held", "5", "10", "open", "64", "1797099337000",
+				     "1797099341012", "true", "0", "0"));
+}
+
+ZTEST(hio_cloud_atci, test_query_deleting_error_idle)
+{
+	g_stub.count = 1681;
+	g_stub.size = -1;
+
+	/* The progress of a delete */
+	tx_info_set(HIO_CLOUD_SPOOL_TX_DELETING, 64, 1797099337000ULL, 1797099341012ULL, false, 20,
+		    0);
+	at_expect("AT$SPOOL?", QUERY("held", "1681", "-1", "deleting", "64", "1797099337000",
+				     "1797099341012", "false", "20", "0"));
+
+	/* Failed after 20 deletes */
+	tx_info_set(HIO_CLOUD_SPOOL_TX_ERROR, 64, 1797099337000ULL, 1797099341012ULL, false, 20,
+		    -EIO);
+	at_expect("AT$SPOOL?", QUERY("held", "1681", "-1", "error", "64", "1797099337000",
+				     "1797099341012", "false", "20", "-5"));
+
+	/* The last commit, deleted */
+	tx_info_set(HIO_CLOUD_SPOOL_TX_IDLE, 64, 1797099337000ULL, 1797099341012ULL, false, 64, 0);
+	at_expect("AT$SPOOL?", QUERY("ready", "1681", "-1", "idle", "64", "1797099337000",
+				     "1797099341012", "false", "64", "0"));
+
+	/* Ids beyond 32 bits print whole, unsigned */
+	tx_info_set(HIO_CLOUD_SPOOL_TX_IDLE, 1, 18446744073709551615ULL, 18446744073709551615ULL,
+		    false, 1, 0);
+	at_expect("AT$SPOOL?", QUERY("ready", "1681", "-1", "idle", "1", "18446744073709551615",
+				     "18446744073709551615", "false", "1", "0"));
 }
 
 ZTEST(hio_cloud_atci, test_read_line)
@@ -395,7 +487,7 @@ ZTEST(hio_cloud_atci, test_fake_range)
 ZTEST(hio_cloud_atci, test_test_cmd)
 {
 	at_expect("AT$SPOOL=?", "$SPOOL: (\"read\",\"export\",\"pop\",\"delete\",\"clear\","
-				"\"fake\",\"begin\",\"commit\",\"rollback\",\"state\")\r\nOK\r\n");
+				"\"fake\",\"begin\",\"commit\",\"rollback\")\r\nOK\r\n");
 }
 
 ZTEST(hio_cloud_atci, test_unknown_subcommand)
@@ -583,27 +675,10 @@ ZTEST(hio_cloud_atci, test_tx_rollback)
 	zassert_equal(g_stub.tx_begin_calls, 0);
 }
 
-ZTEST(hio_cloud_atci, test_tx_state)
+/* The subcommand "state" is gone: it fails like any unknown one */
+ZTEST(hio_cloud_atci, test_tx_state_removed)
 {
-	static const struct {
-		enum hio_cloud_spool_tx state;
-		int result;
-		const char *expected;
-	} cases[] = {
-		{HIO_CLOUD_SPOOL_TX_IDLE, 0, "$SPOOL: \"idle\",0\r\nOK\r\n"},
-		{HIO_CLOUD_SPOOL_TX_BOOT, 0, "$SPOOL: \"boot\",0\r\nOK\r\n"},
-		{HIO_CLOUD_SPOOL_TX_OPEN, 3, "$SPOOL: \"open\",3\r\nOK\r\n"},
-		{HIO_CLOUD_SPOOL_TX_DELETING, 0, "$SPOOL: \"deleting\",0\r\nOK\r\n"},
-		{HIO_CLOUD_SPOOL_TX_ERROR, -EIO, "$SPOOL: \"error\",-5\r\nOK\r\n"},
-		{HIO_CLOUD_SPOOL_TX_IDLE, 1680, "$SPOOL: \"idle\",1680\r\nOK\r\n"},
-	};
-
-	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
-		g_stub.tx_state = cases[i].state;
-		g_stub.tx_result = cases[i].result;
-
-		at_expect("AT$SPOOL=\"state\"", cases[i].expected);
-	}
+	at_expect("AT$SPOOL=\"state\"", error_text(-EINVAL));
 
 	zassert_equal(g_stub.tx_begin_calls + g_stub.tx_rollback_calls, 0);
 }
@@ -649,7 +724,7 @@ ZTEST(hio_cloud_atci, test_tx_commit)
 	at_expect("AT$SPOOL=\"commit\"", "OK\r\n@SPOOL: \"end\",0\r\n");
 
 	/* The next command after the delete */
-	at_expect("AT$SPOOL=\"state\"", "$SPOOL: \"idle\",0\r\nOK\r\n");
+	at_expect("AT$SPOOL=\"rollback\"", "OK\r\n");
 }
 
 /* Bar 8: a failed delete ends with the error URC */
@@ -672,7 +747,7 @@ ZTEST(hio_cloud_atci, test_tx_commit_no_defer)
 
 	at_expect("AT$SPOOL=\"commit\"", error_text(-EBUSY));
 	/* The deferred function of the command ran before the next one */
-	at_expect("AT$SPOOL=\"state\"", "$SPOOL: \"idle\",0\r\nOK\r\n");
+	at_expect("AT$SPOOL=\"rollback\"", "OK\r\n");
 
 	zassert_equal(g_stub.tx_run_calls, 0);
 	zassert_equal(g_stub.tx_failed_calls, 1);

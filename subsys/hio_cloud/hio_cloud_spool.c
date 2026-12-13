@@ -852,6 +852,9 @@ static bool m_exp_frozen;
 static hio_spool_id m_del_from;
 static hio_spool_id m_del_to;
 static uint32_t m_del_count;
+/* The messages the current or last delete run deleted: 0 at its start,
+ * counted by tx_delete(); read by hio_cloud_spool_tx_info_get() */
+static atomic_t m_del_done;
 
 /* Moves the state from @p from to @p to, logging the change; false when the
  * state is not @p from */
@@ -923,6 +926,39 @@ enum hio_cloud_spool_tx hio_cloud_spool_tx_get(int *result)
 	return state;
 }
 
+void hio_cloud_spool_tx_info_get(struct hio_cloud_spool_tx_info *info)
+{
+	/* The state first, as hio_cloud_spool_tx_get() */
+	enum hio_cloud_spool_tx state = (enum hio_cloud_spool_tx)atomic_get(&m_tx_state);
+	int result = (int)atomic_get(&m_tx_result);
+
+	*info = (struct hio_cloud_spool_tx_info){.state = state};
+
+	switch (state) {
+	case HIO_CLOUD_SPOOL_TX_OPEN:
+		info->count = m_exp_count;
+		info->first = m_exp_from;
+		info->last = m_exp_to;
+		info->frozen = m_exp_frozen;
+		break;
+	case HIO_CLOUD_SPOOL_TX_DELETING:
+	case HIO_CLOUD_SPOOL_TX_ERROR:
+	case HIO_CLOUD_SPOOL_TX_IDLE:
+		/* Written before the move to DELETING */
+		info->count = m_del_count;
+		info->first = m_del_from;
+		info->last = m_del_to;
+		info->deleted = (uint32_t)atomic_get(&m_del_done);
+		break;
+	case HIO_CLOUD_SPOOL_TX_BOOT:
+		break;
+	}
+
+	if ((state == HIO_CLOUD_SPOOL_TX_IDLE || state == HIO_CLOUD_SPOOL_TX_ERROR) && result < 0) {
+		info->err = result;
+	}
+}
+
 bool hio_cloud_spool_tx_held(void)
 {
 	return atomic_get(&m_tx_state) != HIO_CLOUD_SPOOL_TX_IDLE;
@@ -989,6 +1025,7 @@ static int tx_delete(hio_spool_id from, hio_spool_id to, uint32_t total, uint32_
 			ret = hio_cloud_spool_delete(bound, HIO_CLOUD_SPOOL_CMD_LOCK_TIMEOUT);
 			if (!ret) {
 				(*deleted)++;
+				atomic_inc(&m_del_done);
 			} else if (ret == -EBUSY || ret == -ENOENT) {
 				ret = 0;
 			}
@@ -1037,6 +1074,9 @@ static void tx_delete_window(hio_spool_id from, hio_spool_id to, uint32_t count,
 			     enum hio_cloud_spool_tx failed)
 {
 	uint32_t deleted = 0;
+
+	atomic_clear(&m_del_done);
+
 	int ret = tx_delete(from, to, count, &deleted);
 
 	if (!ret) {
@@ -1062,6 +1102,15 @@ void hio_cloud_spool_tx_boot_done(void)
 		tx_move(HIO_CLOUD_SPOOL_TX_BOOT, HIO_CLOUD_SPOOL_TX_IDLE, "boot");
 		return;
 	}
+
+	/* The window of the record before the move, as a commit stores it */
+	if (atomic_get(&m_tx_state) != HIO_CLOUD_SPOOL_TX_BOOT) {
+		return;
+	}
+
+	m_del_from = from;
+	m_del_to = to;
+	m_del_count = count;
 
 	if (!tx_move(HIO_CLOUD_SPOOL_TX_BOOT, HIO_CLOUD_SPOOL_TX_DELETING, "boot, commit record")) {
 		return;
@@ -1189,12 +1238,27 @@ int hio_cloud_spool_tx_commit(const void *owner)
 			return -ENOENT;
 		}
 
+		/* The window of the previous commit, for the path back to OPEN: no
+		 * delete ran, so AT$SPOOL? in IDLE must not show this attempt */
+		hio_spool_id prev_from = m_del_from;
+		hio_spool_id prev_to = m_del_to;
+		uint32_t prev_count = m_del_count;
+
 		m_del_from = m_exp_from;
 		m_del_to = m_exp_to;
 		m_del_count = m_exp_count;
 
 		ret = m_del_count ? tx_mark_set() : 0;
 		if (ret) {
+			/* Only ERROR (record not read) keeps the new window: a
+			 * commit again deletes it. The other path went back to
+			 * OPEN, which a disconnect may have ended already */
+			if (atomic_get(&m_tx_state) != HIO_CLOUD_SPOOL_TX_ERROR) {
+				m_del_from = prev_from;
+				m_del_to = prev_to;
+				m_del_count = prev_count;
+			}
+
 			return ret;
 		}
 
@@ -1223,6 +1287,7 @@ void hio_cloud_spool_tx_run(void)
 	if (m_del_count) {
 		tx_delete_window(m_del_from, m_del_to, m_del_count, HIO_CLOUD_SPOOL_TX_ERROR);
 	} else {
+		atomic_clear(&m_del_done);
 		tx_end(0, 0, HIO_CLOUD_SPOOL_TX_ERROR);
 	}
 }
@@ -1302,6 +1367,14 @@ void hio_cloud_spool_tx_test_set(enum hio_cloud_spool_tx state)
 	/* The timeout stays scheduled: it acts on OPEN only */
 	atomic_set(&m_tx_state, state);
 	atomic_set(&m_tx_result, 0);
+}
+
+void hio_cloud_spool_tx_test_forget(void)
+{
+	m_del_from = 0;
+	m_del_to = 0;
+	m_del_count = 0;
+	atomic_clear(&m_del_done);
 }
 
 void hio_cloud_spool_tx_test_window(hio_spool_id *from, hio_spool_id *to, uint32_t *count)

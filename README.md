@@ -94,7 +94,7 @@ build fails unless `CONFIG_HIO_ATCI_STACK_SIZE` (with `HIO_CLOUD_ATCI`) and
 
 | Command | Response | |
 |---|---|---|
-| `AT$SPOOL?` | `$SPOOL: <count>,<size>` | Number of stored messages and `spool size`. |
+| `AT$SPOOL?` | `$SPOOL: "<key>",<value>` lines, see below | State of the spool, and of the export transaction. |
 | `AT$SPOOL="read"` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message (but the one being sent); the message stays stored. |
 | `AT$SPOOL="read",<id>` | `$SPOOL: <id>,"<hex>"` | Line of the oldest message newer than `<id>`. |
 | `AT$SPOOL="export"[,<count>[,<id>]]` | `$SPOOL: <id>,"<hex>"` for each message | Page of lines of the oldest messages (newer than `<id>`), see below; the messages stay stored. |
@@ -105,8 +105,35 @@ build fails unless `CONFIG_HIO_ATCI_STACK_SIZE` (with `HIO_CLOUD_ATCI`) and
 | `AT$SPOOL="begin"` | | Opens an export transaction, see "Export transaction". |
 | `AT$SPOOL="commit"` | | Deletes the messages exported in the transaction; URCs `@SPOOL:`. |
 | `AT$SPOOL="rollback"` | | Ends the transaction, nothing deleted. |
-| `AT$SPOOL="state"` | `$SPOOL: "<state>",<result>` | State of the transaction and the result of the last commit. |
-| `AT$SPOOL=?` | `$SPOOL: ("read","export","pop","delete","clear","fake","begin","commit","rollback","state")` | |
+| `AT$SPOOL=?` | `$SPOOL: ("read","export","pop","delete","clear","fake","begin","commit","rollback")` | |
+
+`AT$SPOOL?` answers key/value lines, always in this order, then `OK`:
+
+```
+AT$SPOOL?
+$SPOOL: "state","ready"
+$SPOOL: "count",1681
+$SPOOL: "size",-1
+$SPOOL: "export","open"
+$SPOOL: "export-count",64
+$SPOOL: "export-first",1797099337000
+$SPOOL: "export-last",1797099341012
+$SPOOL: "export-frozen",false
+$SPOOL: "export-deleted",0
+$SPOOL: "export-error",0
+OK
+```
+
+| Key | Value |
+|---|---|
+| `state` | `"off"` when `spool size` is 0 (the spool is inactive), else `"held"` when the sends hold the spool (the export transaction is in any state but `idle`), else `"ready"`. |
+| `count` | Number of stored messages; empty (`$SPOOL: "count",`) when it cannot be read (the command still ends with `OK`). |
+| `size` | `spool size`. |
+| `export` | State of the export transaction: `"idle"`, `"boot"`, `"open"`, `"deleting"` or `"error"`. |
+| `export-count`, `export-first`, `export-last` | Number of lines and the first and last identifier of the window: the current one in `open` (0, 0, 0 before the first line), the one being deleted in `deleting` and `error`, the one of the last commit since the restart in `idle` (0, 0, 0 with none), 0, 0, 0 in `boot`. |
+| `export-frozen` | `true` when a marker ended the window of the open transaction, else `false`. |
+| `export-deleted` | Messages deleted by the running (`deleting`), failed (`error`) or last (`idle`) delete; 0 in `open` and `boot`. A commit again counts only its own deletes. |
+| `export-error` | In `idle` and `error`, the error (negative `errno`) of the last commit, else 0. |
 
 `<id>` is decimal. With the spool empty, or nothing newer than `<id>`, the
 response is only `OK`. Only a line followed by `OK` is whole. An error is
@@ -255,15 +282,21 @@ deleted only once the application confirms that it saved them.
    (`$SPOOL: <id>,""`) ends the window: the commit does not delete it nor
    the messages after it. Messages stored during the transaction get newer
    identifiers and enter the window only when a page exports them.
-3. Save the lines (e.g. write the file), then `AT$SPOOL="commit"`. Its
+3. Save the lines (e.g. write the file). Before the commit, read
+   `AT$SPOOL?` and compare `export-count`, `export-first` and `export-last`
+   with the unique identifiers of the whole lines in the file (up to the
+   first marker): commit only on a match, else roll back. Only the pages of
+   the owner change the window, so it cannot change between the check and the
+   commit; a transaction that ended meanwhile (timeout, disconnect) makes the
+   commit fail with `-2`. Then `AT$SPOOL="commit"`. Its
    `OK` comes once the window is stored in a record in the file system
    (`CONFIG_HIO_SPOOL_LITTLEFS_DIR` + `.mark`, by default `/lfs1/spool.mark`):
    **from the `OK` on, the messages of the window are deleted** even
    through a reset or power loss, so the application must keep the saved
    lines. On an error of the commit nothing is deleted yet: the transaction
    is open again (repeat the commit, or roll back), or, when the record
-   could not be read back, in `error` (`AT$SPOOL="state"`), where a commit
-   again deletes the window.
+   could not be read back, in `error` (`AT$SPOOL?`, key `export`), where a
+   commit again deletes the window.
 4. The delete runs after the `OK` on the ATCI thread, oldest first, with
    URCs:
    - `@SPOOL: "deleting",<deleted>,<total>` at the start and then at most
@@ -292,10 +325,9 @@ before its first send (`@BOOT`, then `@SPOOL: "deleting"` and `"end"` again,
 counting the messages deleted after the restart); the state is `boot` until
 then.
 
-`AT$SPOOL="state"` gives `$SPOOL: "<state>",<result>`, for an application
-that lost a URC: the state `idle`, `boot`, `open`, `deleting` or `error`,
-the result the number of messages the last commit deleted or its error (0
-before any). Errors: `begin` gives `-16` (`-EBUSY`) during a commit, a
+`AT$SPOOL?` (keys `export`, `export-deleted` and `export-error`) tells an
+application that lost a URC where the transaction is and what the last
+commit deleted or failed with. Errors: `begin` gives `-16` (`-EBUSY`) during a commit, a
 restart or an open transaction of another ATCI instance; `commit` gives `-2`
 (`-ENOENT`) with no open transaction (e.g. after the timeout): nothing was
 deleted, export again. The transaction is AT only (no shell command).

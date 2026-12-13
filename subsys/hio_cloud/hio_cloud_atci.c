@@ -193,18 +193,6 @@ static __noinline int spool_page(const struct hio_atci *atci, const hio_spool_id
 	return spool_result(atci, ret);
 }
 
-/* AT$SPOOL="state": the state of the export transaction and the result of the
- * last commit, for an application that lost a URC */
-static int spool_state(const struct hio_atci *atci)
-{
-	int result;
-	enum hio_cloud_spool_tx state = hio_cloud_spool_tx_get(&result);
-
-	hio_atci_printfln(atci, "$SPOOL: \"%s\",%d", hio_cloud_spool_tx_name(state), result);
-
-	return 0;
-}
-
 /* The end of a session of an ATCI instance ends its export transaction. With
  * two instances, the owner is read before the state changes: a transaction
  * the other instance began in between can end too (nothing is deleted). */
@@ -271,10 +259,6 @@ static int spool_tx(const struct hio_atci *atci, const char *cmd)
 
 	if (!strcmp(cmd, "rollback")) {
 		return spool_result(atci, hio_cloud_spool_tx_rollback(atci));
-	}
-
-	if (!strcmp(cmd, "state")) {
-		return spool_state(atci);
 	}
 
 	return spool_result(atci, -EINVAL);
@@ -375,18 +359,43 @@ static int at_spool_set(const struct hio_atci *atci, char *argv)
 	return spool_tx(atci, cmd);
 }
 
+/* AT$SPOOL?: the spool and the export transaction as key/value lines */
 static int at_spool_read(const struct hio_atci *atci)
 {
+	struct hio_cloud_spool_tx_info tx;
+	const char *state;
 	int count;
-	int ret;
+	int size = hio_spool_get_size();
+	int ret = hio_spool_count(&count);
 
-	ret = hio_spool_count(&count);
-	if (ret) {
-		LOG_ERR("Call `hio_spool_count` failed: %d", ret);
-		return spool_result(atci, ret);
+	hio_cloud_spool_tx_info_get(&tx);
+
+	/* Off (the spool is inactive) wins over held */
+	if (!size) {
+		state = "off";
+	} else if (tx.state != HIO_CLOUD_SPOOL_TX_IDLE) {
+		state = "held";
+	} else {
+		state = "ready";
 	}
 
-	hio_atci_printfln(atci, "$SPOOL: %d,%d", count, hio_spool_get_size());
+	hio_atci_printfln(atci, "$SPOOL: \"state\",\"%s\"", state);
+
+	if (ret) {
+		LOG_ERR("Call `hio_spool_count` failed: %d", ret);
+		hio_atci_printfln(atci, "$SPOOL: \"count\",");
+	} else {
+		hio_atci_printfln(atci, "$SPOOL: \"count\",%d", count);
+	}
+
+	hio_atci_printfln(atci, "$SPOOL: \"size\",%d", size);
+	hio_atci_printfln(atci, "$SPOOL: \"export\",\"%s\"", hio_cloud_spool_tx_name(tx.state));
+	hio_atci_printfln(atci, "$SPOOL: \"export-count\",%u", tx.count);
+	hio_atci_printfln(atci, "$SPOOL: \"export-first\",%llu", (unsigned long long)tx.first);
+	hio_atci_printfln(atci, "$SPOOL: \"export-last\",%llu", (unsigned long long)tx.last);
+	hio_atci_printfln(atci, "$SPOOL: \"export-frozen\",%s", tx.frozen ? "true" : "false");
+	hio_atci_printfln(atci, "$SPOOL: \"export-deleted\",%u", tx.deleted);
+	hio_atci_printfln(atci, "$SPOOL: \"export-error\",%d", tx.err);
 
 	return 0;
 }
@@ -394,19 +403,21 @@ static int at_spool_read(const struct hio_atci *atci)
 static int at_spool_test(const struct hio_atci *atci)
 {
 	hio_atci_println(atci, "$SPOOL: (\"read\",\"export\",\"pop\",\"delete\",\"clear\",\"fake\","
-			       "\"begin\",\"commit\",\"rollback\",\"state\")");
+			       "\"begin\",\"commit\",\"rollback\")");
 
 	return 0;
 }
 
 HIO_ATCI_CMD_REGISTER(spool, "$SPOOL", CONFIG_HIO_CLOUD_ATCI_CMD_AUTH_FLAGS, NULL, at_spool_set,
 		      at_spool_read, at_spool_test,
-		      "Spool of unsent messages: ?=count,size; \"read\"[,<id>], "
+		      "Spool of unsent messages: ? gives the lines \"state\" (off|held|ready), "
+		      "\"count\", \"size\" and \"export\" (idle|boot|open|deleting|error), "
+		      "\"export-count\", \"export-first\", \"export-last\", \"export-frozen\", "
+		      "\"export-deleted\", \"export-error\" of the export transaction; \"read\"[,<id>], "
 		      "\"export\"[,<count>[,<id>]], \"pop\", \"delete\",<id>, \"clear\", "
 		      "\"fake\"[,<count>]; export transaction: \"begin\", \"commit\" (deletes "
 		      "the exported messages, URC @SPOOL: \"end\"; again after an error, counts "
-		      "only its own deletes), \"rollback\", \"state\" "
-		      "(idle|boot|open|deleting|error,<result of the last commit>). Upload a line "
+		      "only its own deletes), \"rollback\". Upload a line "
 		      "without a duplicate only after the delete of its message succeeded.");
 
 #endif /* CONFIG_HIO_CLOUD_SPOOL */

@@ -93,10 +93,9 @@ struct stub_spool {
 	int cb_ret;
 
 	/* The export transaction (hio_cloud_spool_tx_*()): the result of begin
-	 * and rollback, and the state and result of hio_cloud_spool_tx_get() */
+	 * and rollback, and the snapshot of hio_cloud_spool_tx_info_get() */
 	int tx_ret;
-	enum hio_cloud_spool_tx tx_state;
-	int tx_result;
+	struct hio_cloud_spool_tx_info tx_info;
 	/* Record: the calls and the owner of the last one */
 	int tx_begin_calls;
 	int tx_rollback_calls;
