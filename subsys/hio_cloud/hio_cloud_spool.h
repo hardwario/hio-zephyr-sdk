@@ -331,6 +331,18 @@ static inline const char *hio_cloud_spool_tx_name(enum hio_cloud_spool_tx state)
 	return "?";
 }
 
+/* The state of the spool as AT$SPOOL? and `cloud spool state` report it: "off"
+ * (@p size is 0, the spool is inactive) wins over "held" (the export
+ * transaction is not IDLE), else "ready" */
+static inline const char *hio_cloud_spool_state_name(int size, enum hio_cloud_spool_tx tx)
+{
+	if (!size) {
+		return "off";
+	}
+
+	return tx != HIO_CLOUD_SPOOL_TX_IDLE ? "held" : "ready";
+}
+
 /* Whether the sends hold the spool: in every state but IDLE, a send through
  * the spool stores its message without a transfer, and no drain runs */
 bool hio_cloud_spool_tx_held(void);

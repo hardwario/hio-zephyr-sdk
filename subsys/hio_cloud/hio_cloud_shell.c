@@ -377,6 +377,38 @@ static int cmd_spool_count(const struct shell *shell, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_spool_state(const struct shell *shell, size_t argc, char **argv)
+{
+	struct hio_cloud_spool_tx_info tx;
+	int count;
+	int size = hio_spool_get_size();
+	int ret = hio_spool_count(&count);
+
+	hio_cloud_spool_tx_info_get(&tx);
+
+	shell_print(shell, "state: %s", hio_cloud_spool_state_name(size, tx.state));
+
+	if (ret) {
+		LOG_ERR("Call `hio_spool_count` failed: %d", ret);
+		shell_print(shell, "count: ");
+	} else {
+		shell_print(shell, "count: %d", count);
+	}
+
+	shell_print(shell, "size: %d", size);
+	shell_print(shell, "export: %s", hio_cloud_spool_tx_name(tx.state));
+	shell_print(shell, "export-count: %u", tx.count);
+	shell_print(shell, "export-first: %llu", (unsigned long long)tx.first);
+	shell_print(shell, "export-last: %llu", (unsigned long long)tx.last);
+	shell_print(shell, "export-frozen: %s", tx.frozen ? "true" : "false");
+	shell_print(shell, "export-deleted: %u", tx.deleted);
+	shell_print(shell, "export-error: %d", tx.err);
+
+	shell_print(shell, "command succeeded");
+
+	return 0;
+}
+
 static int cmd_spool_read(const struct shell *shell, size_t argc, char **argv)
 {
 	hio_spool_id after;
@@ -540,6 +572,12 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 
 	SHELL_CMD_ARG(count, NULL, "Get the number of stored messages and the spool size.",
 		      cmd_spool_count, 1, 0),
+
+	SHELL_CMD_ARG(state, NULL,
+		      "Get the spool state as AT$SPOOL? does: state, count, size, export, "
+		      "export-count, export-first, export-last, export-frozen, "
+		      "export-deleted, export-error.",
+		      cmd_spool_state, 1, 0),
 
 	SHELL_CMD_ARG(read, NULL,
 		      "Write out the line of the oldest message, or of the oldest one newer "

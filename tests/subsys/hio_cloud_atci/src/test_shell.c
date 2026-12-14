@@ -372,3 +372,86 @@ ZTEST(hio_cloud_shell_spool, test_shell_export_refused_on_dummy)
 	zassert_equal(run(NULL, "cloud spool export 2 5"), -ENOTSUP);
 	zassert_equal(g_stub.page_calls, 0);
 }
+
+/* Whether @p lines are in m_output in this order, one after another */
+static void expect_lines(const char *const *lines, size_t n)
+{
+	const char *p = m_output;
+
+	for (size_t i = 0; i < n; i++) {
+		const char *at = strstr(p, lines[i]);
+
+		zassert_not_null(at, "line `%s` missing or out of order: %s", lines[i], m_output);
+		p = at + strlen(lines[i]);
+	}
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_state_ready)
+{
+	g_stub.count = 300;
+	g_stub.size = -1;
+	g_stub.tx_info = (struct hio_cloud_spool_tx_info){
+		.state = HIO_CLOUD_SPOOL_TX_IDLE,
+		.count = 300,
+		.first = 1797176738000ULL,
+		.last = 1797176802000ULL,
+		.deleted = 236,
+	};
+
+	zassert_ok(run(&m_test_shell, "cloud spool state"));
+
+	static const char *const lines[] = {
+		"state: ready\r\n",        "count: 300\r\n",
+		"size: -1\r\n",            "export: idle\r\n",
+		"export-count: 300\r\n",   "export-first: 1797176738000\r\n",
+		"export-last: 1797176802000\r\n", "export-frozen: false\r\n",
+		"export-deleted: 236\r\n", "export-error: 0\r\n",
+		"command succeeded",
+	};
+	expect_lines(lines, ARRAY_SIZE(lines));
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_state_held)
+{
+	g_stub.count = 2;
+	g_stub.size = 100;
+	g_stub.tx_info = (struct hio_cloud_spool_tx_info){
+		.state = HIO_CLOUD_SPOOL_TX_OPEN,
+		.count = 5,
+		.first = 10,
+		.last = 20,
+		.frozen = true,
+	};
+
+	zassert_ok(run(&m_test_shell, "cloud spool state"));
+
+	static const char *const lines[] = {
+		"state: held\r\n",       "count: 2\r\n",         "size: 100\r\n",
+		"export: open\r\n",      "export-count: 5\r\n",  "export-first: 10\r\n",
+		"export-last: 20\r\n",   "export-frozen: true\r\n",
+		"export-deleted: 0\r\n", "export-error: 0\r\n",  "command succeeded",
+	};
+	expect_lines(lines, ARRAY_SIZE(lines));
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_state_off_wins_over_held)
+{
+	g_stub.count = 0;
+	g_stub.size = 0;
+	g_stub.tx_info.state = HIO_CLOUD_SPOOL_TX_OPEN;
+
+	zassert_ok(run(&m_test_shell, "cloud spool state"));
+	zassert_not_null(strstr(m_output, "state: off\r\n"), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "export: open\r\n"), "output: %s", m_output);
+	zassert_is_null(strstr(m_output, "held"), "output: %s", m_output);
+}
+
+ZTEST(hio_cloud_shell_spool, test_shell_state_count_error)
+{
+	g_stub.count_ret = -EIO;
+	g_stub.size = 10;
+
+	zassert_ok(run(&m_test_shell, "cloud spool state"));
+	zassert_not_null(strstr(m_output, "count: \r\nsize: 10\r\n"), "output: %s", m_output);
+	zassert_not_null(strstr(m_output, "command succeeded"), "output: %s", m_output);
+}

@@ -207,6 +207,7 @@ that walk, so a new walk comes once per min(`<count>`, 64) messages.
 | Shell command | Output | |
 |---|---|---|
 | `cloud spool count` | `count: <count>`, `size: <size>` | As `AT$SPOOL?`. |
+| `cloud spool state` | `<key>: <value>` lines, then `command succeeded` | As `AT$SPOOL?`, without the quotes. |
 | `cloud spool read [<id>]` | `<id> <hex>` | As `AT$SPOOL="read"[,<id>]`. |
 | `cloud spool export [<count> [<id>]]` | `<id> <hex>` for each message | As `AT$SPOOL="export"[,<count>[,<id>]]`; a message that cannot be exported now gets a warning. |
 | `cloud spool pop` | `<id> <hex>` | As `AT$SPOOL="pop"`. |
@@ -215,9 +216,9 @@ that walk, so a new walk comes once per min(`<count>`, 64) messages.
 | `cloud spool fake [<count>]` | | As `AT$SPOOL="fake"[,<count>]`. |
 
 On the dummy shell backend (`AT$SHELL`, the shell of the cloud) only
-`cloud spool count` runs; the others fail with `-ENOTSUP` (the dummy backend
-runs a command in the thread of its caller, whose stack is not sized for the
-spool calls).
+`cloud spool count` and `cloud spool state` run; the others fail with
+`-ENOTSUP` (the dummy backend runs a command in the thread of its caller,
+whose stack is not sized for the spool calls).
 
 Line (version `0x01`), lowercase hex: version (1 B), serial number (u32 BE),
 `stored_at` (u64 BE, UTC time of the save [s]), decoder hash (8 B), CBOR (1 to

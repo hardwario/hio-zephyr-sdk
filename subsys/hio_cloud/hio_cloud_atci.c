@@ -370,14 +370,7 @@ static int at_spool_read(const struct hio_atci *atci)
 
 	hio_cloud_spool_tx_info_get(&tx);
 
-	/* Off (the spool is inactive) wins over held */
-	if (!size) {
-		state = "off";
-	} else if (tx.state != HIO_CLOUD_SPOOL_TX_IDLE) {
-		state = "held";
-	} else {
-		state = "ready";
-	}
+	state = hio_cloud_spool_state_name(size, tx.state);
 
 	hio_atci_printfln(atci, "$SPOOL: \"state\",\"%s\"", state);
 
