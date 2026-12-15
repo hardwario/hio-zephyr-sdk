@@ -20,3 +20,8 @@ west-commands:
       - name: bin-to-at
         class: BinToAt
         help: Convert binary file to AT commands for DFU
+  - file: scripts/west_commands/flash-mcp.py
+    commands:
+      - name: flash-mcp
+        class: FlashMCP
+        help: flash through the device-console MCP server and reconnect RTT
