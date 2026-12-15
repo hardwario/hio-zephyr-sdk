@@ -10,12 +10,33 @@ This repository depends on the [sdk-nrf](https://github.com/nrfconnect/sdk-nrf) 
 
 ## Installation
 
-Python dependencies of the SDK scripts (`west gen-codec`, `west serial-console`,
+Python dependencies of the SDK scripts (`west gen-codec`, `west serial-console`, `west flash-mcp`,
 `cmake/app_codec.cmake`) are listed in `requirements.txt`:
 
 ```sh
 pip install -r hio-zephyr-sdk/requirements.txt
 ```
+
+## Flashing through the device console: `west flash-mcp`
+
+When the device-console MCP server (`rttt`) holds the J-Link for RTT,
+`west flash` would fight it for the probe. `west flash-mcp` asks the server to
+flash instead and then reconnects RTT:
+
+```sh
+west flash-mcp                      # build dir as west flash, merged.hex
+west flash-mcp -d build -f other.hex
+west flash-mcp --url http://bench:8090/mcp
+west flash-mcp --rtt-address elf    # attach RTT at _SEGGER_RTT of the new ELF
+```
+
+The server URL comes from `--url`, else from the `device-console` entry
+(`--server` to pick another) of the nearest `.mcp.json` in the current
+directory, its parents or the west workspace (`--mcp-json` to name the file).
+`headers` of that entry and `${VAR}` references are honoured. A server on
+another machine gets the firmware uploaded first (`--upload` / `--no-upload`
+to force). The RTT address passed with `--rtt-address` is sticky on the
+server; `--rtt-address auto` returns it to J-Link auto-search.
 
 ## CBOR codec
 
